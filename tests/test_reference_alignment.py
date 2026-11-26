@@ -38,6 +38,20 @@ class ReferenceAlignmentTests(unittest.TestCase):
         self.assertEqual(updated["shape"]["regions"]["y2"]["reference_band_pct"], [-15., 15.])
         self.assertEqual(session.reassess(record, updated)["status"], "flat")
 
+    def test_worst_error_keeps_the_sign_of_the_largest_magnitude(self):
+        time_s, voltage_v = samples(7, .15, period=4000)
+        _, low_pulse_v = samples(7, -.25, period=4000)
+        first_pulse = time_s < 2e-6
+        voltage_v[first_pulse] = low_pulse_v[first_pulse]
+
+        shape = evaluate_waveform(time_s, voltage_v, alignment_tolerance_pct=7.)["shape"]
+        errors = [pulse["areas"]["y2"]["error_pct"] for pulse in shape["pulse_regions"].values()]
+        self.assertGreater(np.median(errors), 7.)
+        self.assertLess(min(errors), -max(errors))
+        self.assertEqual(shape["axis_worst_errors_pct"]["y2"], min(errors))
+        self.assertEqual(shape["axis_scores_pct"]["y2"], -min(errors))
+        self.assertIsNone(shape["candidate"])
+
     def test_invalid_red_endpoints_and_tolerance_are_rejected(self):
         record = capture(1)
         with self.assertRaisesRegex(ValueError, "y1 红区"):

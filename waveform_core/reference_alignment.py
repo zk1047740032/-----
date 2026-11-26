@@ -186,10 +186,12 @@ def assess_alignment(record, report, *, tolerance_pct=DEFAULT_ALIGNMENT_TOLERANC
             failed.append(number)
         pulse_regions[number] = dict(reference_level_v=reference, areas=areas)
 
-    regions, axis_scores = {}, {}
+    regions, axis_scores, axis_worst_errors = {}, {}, {}
     for axis, label in AXIS_LABELS.items():
         errors = [pulse["areas"][axis]["error_pct"] for pulse in pulse_regions.values()]
-        axis_scores[axis] = None if None in errors else max(abs(error) for error in errors)
+        worst_error = None if None in errors else max(errors, key=abs)
+        axis_worst_errors[axis] = worst_error
+        axis_scores[axis] = None if worst_error is None else abs(worst_error)
         requested = limits[axis]
         voting = requested + ALIGNMENT_TOLERANCE_EPS
         requested_limits = [-requested, requested]
@@ -209,7 +211,7 @@ def assess_alignment(record, report, *, tolerance_pct=DEFAULT_ALIGNMENT_TOLERANC
     ramp_supported = window.get("alignment_ramp_supported", True)
     result = dict(status="uncertain", reason="", candidate=None, regions=regions,
                   directions=directions, score_pct=max(axis_scores.values()) if not missing else None,
-                  axis_scores_pct=axis_scores,
+                  axis_scores_pct=axis_scores, axis_worst_errors_pct=axis_worst_errors,
                   tolerance_pct=tolerance_pct, pulse_regions=pulse_regions,
                   reference_level_v=float(np.median(reference_values)) if reference_values else None,
                   raw_passed=bool(flatness["raw_passed"]), shape_failed_pulses=failed,

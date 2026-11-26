@@ -2,7 +2,8 @@
 
 from datetime import datetime
 from ipaddress import ip_address
-from math import ceil
+import json
+from math import ceil, isfinite
 from pathlib import Path
 import socket
 import sys
@@ -10,7 +11,7 @@ from threading import Event, Lock
 from time import monotonic
 
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QPointF, QRectF, QStandardPaths, QThread, Qt, Signal
+from PySide6.QtCore import QEvent, QIODevice, QPointF, QRectF, QSaveFile, QStandardPaths, QThread, Qt, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QIntValidator, QPainter, QPen,
                           QPolygonF, QTextCharFormat, QTextCursor)
 from PySide6 import QtWidgets as W
@@ -18,8 +19,10 @@ from serial.tools.list_ports import comports
 
 from pulse_board_port import BOARD_BAUDRATE, SHAPE_INDEX_D, SHAPE_REGISTER_MAX, PulseBoardPort
 from scope_capture import SCOPE_CHANNEL, SCOPE_PORT, SCOPE_TIMEOUT_S, ScopeConnection
+from waveform_core.hold_comparison import validate_phase_window
 from waveform_core.reference_alignment import (ALIGNMENT_TOLERANCE_EPS, AXIS_LABELS,
-                                               DEFAULT_ALIGNMENT_TOLERANCE_PCT, OBSERVATION_WINDOWS)
+                                               DEFAULT_ALIGNMENT_TOLERANCE_PCT, OBSERVATION_WINDOWS,
+                                               validate_alignment_tolerance)
 from waveform_simulation import (
     DEFAULT_FREQUENCY,
     DEFAULT_RAW_LIMIT,
@@ -32,6 +35,7 @@ from waveform_simulation import (
 )
 
 
+ALGORITHM_CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
 PULSE_TIME_LABEL = "相对上升 50% 交点"
 PULSE_LEGEND = "保持期 · 红区 y0–y2 · 蓝区参考"
 PREVIEW_RED = "#b04a64"
@@ -397,6 +401,7 @@ class WaveformWindow(W.QMainWindow):
 
         screen = self.screen().availableGeometry()
         self.resize(min(1240, screen.width() - 36), min(790, screen.height() - 52))
+        self.load_algorithm_config()
         self.clear_measurement()
         self.update_controls()
         self.append_log("可连接示波器、打开波形文件，或开启模拟模式。")
@@ -519,6 +524,25 @@ class WaveformWindow(W.QMainWindow):
             row.addWidget(button)
         return widget
 
+    def load_algorithm_config(self):
+        try:
+            config = json.loads(ALGORITHM_CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            windows = {axis: validate_phase_window(config["red_windows"][axis]) for axis in AXIS_LABELS}
+            tolerances = validate_alignment_tolerance(config["alignment_tolerance_pct"])
+            if not isinstance(tolerances, dict):
+                raise ValueError("红蓝允许偏差须按 y0、y1、y2 设置。")
+            raw_limit = float(config["raw_limit_pct"])
+            if not isfinite(raw_limit) or raw_limit <= 0:
+                raise ValueError("不平度上限须为大于 0 的有限百分比。")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
+            self.append_log(f"读取 config.json 失败，使用默认算法参数。{error}", level="warning")
+            return
+
+        self.red_windows, self.red_tolerances_pct = windows, tolerances
+        self.raw_limit_pct = raw_limit
+
     def edit_red_parameters(self):
         dialog = W.QDialog(self)
         dialog.setWindowTitle("红区参数")
@@ -612,8 +636,18 @@ class WaveformWindow(W.QMainWindow):
                     return
                 windows[axis] = (left.value() / 100, right.value() / 100)
                 tolerances[axis] = tolerance.value()
+            raw_limit_pct = raw_limit.value()
+            parameters = dict(red_windows=windows, alignment_tolerance_pct=tolerances, raw_limit_pct=raw_limit_pct)
+            content = (json.dumps(parameters, indent=2, allow_nan=False) + "\n").encode("utf-8")
+            config = QSaveFile(str(ALGORITHM_CONFIG_PATH))
+            if (not config.open(QIODevice.OpenModeFlag.WriteOnly)
+                    or config.write(content) != len(content) or not config.commit()):
+                error.setText("保存 config.json 失败。请检查文件和目录的写入权限。")
+                error.show()
+                self.append_log(f"保存算法参数失败。{config.errorString()}", level="warning")
+                return
             self.red_windows, self.red_tolerances_pct = windows, tolerances
-            self.raw_limit_pct = raw_limit.value()
+            self.raw_limit_pct = raw_limit_pct
             dialog.accept()
 
         standard = W.QDialogButtonBox.StandardButton
@@ -754,7 +788,7 @@ class WaveformWindow(W.QMainWindow):
         values.setColumnMinimumWidth(1, 54)
         values.setColumnMinimumWidth(2, 51)
         right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        for column, title in enumerate(("红蓝偏差", "最大值", "允许值")):
+        for column, title in enumerate(("红蓝偏差", "最差偏差", "允许值")):
             heading = label(title, "muted")
             if column:
                 heading.setAlignment(right)
@@ -763,7 +797,7 @@ class WaveformWindow(W.QMainWindow):
         for row, axis in enumerate(AXIS_LABELS, 1):
             values.addWidget(label(axis), row, 0)
             score = label("—", "value")
-            score.setAccessibleName(f"{axis} 最大红蓝偏差")
+            score.setAccessibleName(f"{axis} 最差红蓝偏差")
             score.setAlignment(right)
             limit = label("—", "muted")
             limit.setAccessibleName(f"{axis} 允许偏差")
@@ -1274,10 +1308,10 @@ class WaveformWindow(W.QMainWindow):
 
     def show_axis_readouts(self, shape=None):
         for axis, (score_label, limit_label) in self.axis_readouts.items():
-            score = shape["axis_scores_pct"][axis] if shape is not None else None
+            error = shape["axis_worst_errors_pct"][axis] if shape is not None else None
             limit = shape["regions"][axis]["reference_band_pct"][1] if shape is not None else None
-            exceeds_limit = score is not None and score > limit + ALIGNMENT_TOLERANCE_EPS
-            score_label.setText("—" if score is None else f"{score:.2f}%")
+            exceeds_limit = error is not None and abs(error) > limit + ALIGNMENT_TOLERANCE_EPS
+            score_label.setText("—" if error is None else f"{error:+.2f}%")
             score_label.setProperty("state", "fail" if exceeds_limit else "")
             score_label.style().unpolish(score_label)
             score_label.style().polish(score_label)
