@@ -8,3 +8,6 @@ __pycache__/
 /build/
 /dist/
 /方波评价.exe
+
+# 本地算法参数
+/config.json
