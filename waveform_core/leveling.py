@@ -198,7 +198,7 @@ class LevelingSession:
 
     def _check_window(self, window):
         for key in ("phase", "sensitivity_available", "sensitivity_phase_bands", "sensitivity_windows",
-                    "reference_fingerprint", "reference_operating_point", "alignment_windows"):
+                    "reference_fingerprint", "reference_operating_point", "alignment_windows", "alignment_y0_ns"):
             if not np.array_equal(window.get(key), self.window.get(key)):
                 raise ValueError("本轮参考保持期已经锁定。请在同一窗口下复评。")
 

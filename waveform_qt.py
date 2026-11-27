@@ -373,6 +373,7 @@ class WaveformWindow(W.QMainWindow):
         self.scope_rendered = (None, None)
         self.closing = False
         self.waveform_directory = ""
+        self.auto_y0 = True
         self.red_windows = {axis: OBSERVATION_WINDOWS[axis] for axis in AXIS_LABELS}
         self.red_tolerances_pct = dict.fromkeys(AXIS_LABELS, DEFAULT_ALIGNMENT_TOLERANCE_PCT)
         self.raw_limit_pct = DEFAULT_RAW_LIMIT
@@ -528,6 +529,9 @@ class WaveformWindow(W.QMainWindow):
         try:
             config = json.loads(ALGORITHM_CONFIG_PATH.read_text(encoding="utf-8-sig"))
             windows = {axis: validate_phase_window(config["red_windows"][axis]) for axis in AXIS_LABELS}
+            auto_y0 = config.get("auto_y0", True)
+            if not isinstance(auto_y0, bool):
+                raise ValueError("y0 自动选区须为布尔值。")
             tolerances = validate_alignment_tolerance(config["alignment_tolerance_pct"])
             if not isinstance(tolerances, dict):
                 raise ValueError("红蓝允许偏差须按 y0、y1、y2 设置。")
@@ -541,6 +545,7 @@ class WaveformWindow(W.QMainWindow):
             return
 
         self.red_windows, self.red_tolerances_pct = windows, tolerances
+        self.auto_y0 = auto_y0
         self.raw_limit_pct = raw_limit
 
     def edit_red_parameters(self):
@@ -566,7 +571,10 @@ class WaveformWindow(W.QMainWindow):
         table_layout.setSpacing(8)
         table_layout.addWidget(label("红区参数", "section"))
         editor_layout.addWidget(table)
-        editor_layout.addWidget(label("端点按半高宽填写，允许偏差相对蓝区。", "muted"))
+        auto_y0 = W.QCheckBox("自动定位 y0 左肩")
+        auto_y0.setChecked(self.auto_y0)
+        table_layout.addWidget(auto_y0)
+        editor_layout.addWidget(label("手动端点按半高宽填写，自动 y0 红框随评价更新。", "muted"))
 
         raw_limit = AlgorithmParameterSpinBox(self.raw_limit_pct, minimum=0.01, suffix=" %")
         raw_limit.setAccessibleName("原始不平度上限")
@@ -615,29 +623,43 @@ class WaveformWindow(W.QMainWindow):
 
         def update_preview():
             for axis, (left, right, _) in inputs.items():
-                interval = (left.value(), right.value())
-                valid = interval[0] < interval[1]
-                regions[axis].setVisible(valid)
-                if valid:
+                automatic = axis == "y0" and auto_y0.isChecked()
+                left.setEnabled(not automatic)
+                right.setEnabled(not automatic)
+                interval = None
+                if automatic:
+                    if self.evaluated_y0_ns is not None:
+                        scale = 100 / self.evaluated_pulse["width50_ns"]
+                        interval = tuple(value * scale for value in self.evaluated_y0_ns)
+                elif left.value() < right.value():
+                    interval = left.value(), right.value()
+                regions[axis].setVisible(interval is not None)
+                if interval is not None:
                     regions[axis].setRegion(interval)
 
         for left, right, _ in inputs.values():
             left.valueChanged.connect(update_preview)
             right.valueChanged.connect(update_preview)
+        auto_y0.toggled.connect(update_preview)
         update_preview()
 
         def apply():
             windows, tolerances = {}, {}
+            automatic = auto_y0.isChecked()
             for axis, (left, right, tolerance) in inputs.items():
+                tolerances[axis] = tolerance.value()
+                if axis == "y0" and automatic:
+                    windows[axis] = self.red_windows[axis]
+                    continue
                 if left.value() >= right.value():
                     error.setText(f"{axis} 左端点须小于右端点。")
                     error.show()
                     left.setFocus()
                     return
                 windows[axis] = (left.value() / 100, right.value() / 100)
-                tolerances[axis] = tolerance.value()
             raw_limit_pct = raw_limit.value()
-            parameters = dict(red_windows=windows, alignment_tolerance_pct=tolerances, raw_limit_pct=raw_limit_pct)
+            parameters = dict(red_windows=windows, alignment_tolerance_pct=tolerances,
+                              raw_limit_pct=raw_limit_pct, auto_y0=automatic)
             content = (json.dumps(parameters, indent=2, allow_nan=False) + "\n").encode("utf-8")
             config = QSaveFile(str(ALGORITHM_CONFIG_PATH))
             if (not config.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -647,6 +669,7 @@ class WaveformWindow(W.QMainWindow):
                 self.append_log(f"保存算法参数失败。{config.errorString()}", level="warning")
                 return
             self.red_windows, self.red_tolerances_pct = windows, tolerances
+            self.auto_y0 = automatic
             self.raw_limit_pct = raw_limit_pct
             dialog.accept()
 
@@ -1140,7 +1163,7 @@ class WaveformWindow(W.QMainWindow):
             return scan_axis(*(widget.value() for widget in widgets), name)
 
         return SimulationSettings(axis(self.frequencies, "重频"), axis(self.widths, "脉宽"),
-                                  red_windows=self.red_windows.copy(),
+                                  red_windows=self.red_windows.copy(), auto_y0=self.auto_y0,
                                   **self.evaluation_thresholds())
 
     def open_waveform(self):
@@ -1155,7 +1178,7 @@ class WaveformWindow(W.QMainWindow):
         if self.scope_thread is not None and self.scope_thread.live:
             self.disconnect_scope()
         self.start_evaluation(FileEvaluationSettings(source, self.evaluation_thresholds(),
-                                                     red_windows=self.red_windows.copy()))
+                                                     red_windows=self.red_windows.copy(), auto_y0=self.auto_y0))
 
     def single_evaluation(self):
         if self.scope_frozen:
@@ -1183,7 +1206,7 @@ class WaveformWindow(W.QMainWindow):
             return
         self.scope_frozen = True
         self.start_evaluation(ScopeEvaluationSettings(frame, self.evaluation_thresholds(),
-                                                      red_windows=self.red_windows.copy()))
+                                                      red_windows=self.red_windows.copy(), auto_y0=self.auto_y0))
 
     def start_run(self, *, single):
         if self.worker is not None or not self.simulation_toggle.isChecked():
@@ -1417,6 +1440,7 @@ class WaveformWindow(W.QMainWindow):
         self.scope_evaluation_items.clear()
         self.scope_preview_range = None
         self.evaluated_pulse = None
+        self.evaluated_y0_ns = None
         self.progress.setValue(0)
         self.set_verdict("待采集")
         self.show_axis_readouts()
@@ -1457,6 +1481,7 @@ class WaveformWindow(W.QMainWindow):
         self.show_axis_advice(shape)
         pulse = measurement.pulse
         self.evaluated_pulse = pulse
+        self.evaluated_y0_ns = report["window"].get("alignment_y0_ns")
         pulse_count = f"{len(flatness['pulses'])} 个完整脉冲"
         self.pulse_caption.setText(f"{pulse_count} · 图示第 {pulse['number']} 个")
         self.reason.setText("保持期不平度超限。" if shape["status"] == "flat" and not report["passed"]
@@ -1467,6 +1492,9 @@ class WaveformWindow(W.QMainWindow):
         regions = []
         areas = [("hold", window["phase"]), *window["alignment_windows"].items()]
         for role, interval in areas:
+            in_ns = role == "y0" and "alignment_y0_ns" in window
+            if in_ns:
+                interval = window["alignment_y0_ns"]
             if interval is None:
                 continue
             if role == "hold":
@@ -1477,7 +1505,8 @@ class WaveformWindow(W.QMainWindow):
                 fill, edge = (223, 118, 128, 50), (223, 118, 128, 148)
             pen = pg.mkPen(edge)
             for rise50_ns, width_ns in pulse_geometry:
-                region = pg.LinearRegionItem([rise50_ns + part * width_ns for part in interval],
+                scale = 1. if in_ns else width_ns
+                region = pg.LinearRegionItem([rise50_ns + part * scale for part in interval],
                                              movable=False, brush=fill, pen=pen)
                 region.setZValue(-1)
                 self.plot.addItem(region, ignoreBounds=True)

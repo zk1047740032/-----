@@ -42,6 +42,7 @@ class SimulationSettings:
     alignment_tolerance_pct: float | dict[str, float]
     raw_limit_pct: float
     red_windows: dict[str, tuple[float, float]] | None = None
+    auto_y0: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "alignment_tolerance_pct",
@@ -73,6 +74,7 @@ class FileEvaluationSettings:
     source_file: Path
     thresholds: dict[str, float | dict[str, float]]
     red_windows: dict[str, tuple[float, float]] | None = None
+    auto_y0: bool = False
 
     count = 1
 
@@ -82,6 +84,7 @@ class ScopeEvaluationSettings:
     frame: ScopeFrame
     thresholds: dict[str, float | dict[str, float]]
     red_windows: dict[str, tuple[float, float]] | None = None
+    auto_y0: bool = False
 
     count = 1
 
@@ -194,7 +197,8 @@ def run_evaluation(settings: SimulationSettings | FileEvaluationSettings | Scope
                     time_s, voltage_v, interval = frame.time_s, frame.voltage_v, frame.sample_interval_s
                 record = prepare_timed_waveform(time_s, voltage_v, sample_interval_s=interval,
                                                 path=source_file)
-            report = evaluate_shape_record(record, red_windows=settings.red_windows, **settings.thresholds)
+            report = evaluate_shape_record(record, red_windows=settings.red_windows, auto_y0=settings.auto_y0,
+                                           **settings.thresholds)
             if cancelled.is_set():
                 return SimulationOutcome("stopped", evaluated)
             pulse = next(pulse for pulse in record.pulses

@@ -72,6 +72,53 @@ class ReferenceAlignmentTests(unittest.TestCase):
                 self.assertEqual(report["shape"]["regions"]["y0"], initial["shape"]["regions"]["y0"])
                 self.assertIsNotNone(report["shape"]["score_pct"])
 
+    def test_auto_y0_locates_and_locks_nanosecond_window(self):
+        short = capture(1, width=100)
+        long = capture(2, width=700)
+        initial = evaluate_shape_record(short, auto_y0=True)
+        wide = evaluate_shape_record(long, auto_y0=True)
+        left, right = initial["window"]["alignment_y0_ns"]
+        self.assertGreater(left, 2.)
+        self.assertLess(right, 11.)
+        np.testing.assert_allclose(wide["window"]["alignment_y0_ns"], (left, right), atol=.3)
+
+        later_hold = evaluate_shape_record(short, auto_y0=True, confirmed_phase=(.14, .755))
+        self.assertEqual(later_hold["window"]["alignment_y0_ns"], (left, right))
+
+        session = LevelingSession()
+        session.start(short, initial)
+        locked = evaluate_shape_record(long, window=session.window)
+        self.assertEqual(locked["window"]["alignment_y0_ns"], (left, right))
+        for pulse in long.pulses:
+            time = pulse["time_ns"]
+            expected = np.median(pulse["voltage_v"][(time >= left) & (time <= right)]) - pulse["baseline_v"]
+            self.assertEqual(locked["shape"]["pulse_regions"][pulse["number"]]["areas"]["y0"]["level_v"], expected)
+
+    def test_auto_y0_requests_review_when_y1_leaves_too_few_samples(self):
+        record = capture(1, width=100)
+        report = evaluate_shape_record(record, auto_y0=True, red_windows={"y1": (.01, .23)})
+        self.assertIsNone(report["window"]["alignment_y0_ns"])
+        self.assertIsNone(report["shape"]["axis_worst_errors_pct"]["y0"])
+        self.assertFalse(report["shape"]["geometry_valid"])
+        self.assertIsNone(report["shape"]["candidate"])
+        self.assertIn("y0 左肩", report["shape"]["reason"])
+
+    def test_auto_y0_finds_bend_before_sustained_low_slope(self):
+        time = np.arange(-200., 340., .2)
+        fast_rise = .12 * np.clip(time, 0., 7.)
+        slow_shoulder = .018 * np.maximum(time - 7., 0.)
+        falling_edge = np.clip((102. - time) / 5., 0., 1.)
+        voltage = np.minimum(fast_rise + slow_shoulder, falling_edge)
+        record = prepare_timed_waveform(time * 1e-9, voltage)
+        pulse, = record.pulses
+        report = evaluate_shape_record(record, auto_y0=True)
+        window = report["window"]
+        left, _ = window["alignment_y0_ns"]
+        bend = 7. - pulse["timing_start_s"] * 1e9
+        self.assertAlmostEqual(left, bend, delta=.25)
+        stable_phase, _ = window["alignment_ramp"]["estimated_range"]
+        self.assertGreater(stable_phase * pulse["width50_ns"], left + 4.)
+
     def test_thresholds_reclassify_same_numbers_without_another_capture(self):
         record = capture(1, -.12)
         initial = evaluate_shape_record(record, alignment_tolerance_pct=3.)

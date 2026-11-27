@@ -11,6 +11,7 @@ from collections.abc import Mapping
 import numpy as np
 from scipy.signal import savgol_filter
 
+from .capture_sampling import pulse_sample_intervals_ns
 from .hold_comparison import validate_phase_window
 from .shape_feedback import _region_assessment
 
@@ -28,6 +29,8 @@ OBSERVATION_WINDOWS = {
 }
 RAMP_SEARCH_END = OBSERVATION_WINDOWS["y1"][0]
 MIN_REGION_SAMPLES = 3
+Y0_SHOULDER_LENGTH_NS = 6.
+Y0_APPROACH_LENGTH_NS = 2.
 
 
 def _ramp_end(pulse):
@@ -50,8 +53,36 @@ def _ramp_end(pulse):
     return None
 
 
-def _clip_regions(phase, red_windows):
-    left, right = phase
+def _shoulder_knee_ns(pulse):
+    """Find the joint between the steep rise and the slower shoulder."""
+    time, voltage = pulse["time_ns"], pulse["voltage_v"]
+    rise_10_to_50_ns = -pulse["rise10_ns"]
+    if not np.isfinite(rise_10_to_50_ns) or rise_10_to_50_ns <= 0.:
+        return None
+    dt = float(np.median(np.diff(time)))
+    # Use the measured rise duration to focus on the late part of the edge.
+    stop = min(2.5 * rise_10_to_50_ns, RAMP_SEARCH_END * pulse["width50_ns"])
+    edge = (time >= .55 * rise_10_to_50_ns) & (time <= stop)
+    time, voltage = time[edge], voltage[edge]
+    side_samples = max(3, int(np.ceil(.20 * rise_10_to_50_ns / dt)))
+    count = len(time) - 2 * side_samples
+    if count <= 0:
+        return None
+    offsets = np.ones_like(time)
+
+    def fit(knee):
+        design = np.column_stack((offsets, time, np.maximum(time - knee, 0.)))
+        coefficients, residual, _, _ = np.linalg.lstsq(design, voltage, rcond=None)
+        return residual[0], coefficients[1], coefficients[1] + coefficients[2], knee
+
+    indices = np.linspace(side_samples, len(time) - side_samples - 1, min(64, count), dtype=int)
+    _, before, after, knee = min(fit(time[index]) for index in indices)
+    if before <= 0. or abs(after) > .5 * before:
+        return None
+    return float(knee)
+
+
+def _observation_windows(red_windows):
     windows = OBSERVATION_WINDOWS.copy()
     if red_windows is not None:
         if not isinstance(red_windows, Mapping) or red_windows.keys() - AXIS_LABELS.keys():
@@ -61,6 +92,11 @@ def _clip_regions(phase, red_windows):
                 windows[axis] = validate_phase_window(interval)
             except (TypeError, ValueError, OverflowError) as error:
                 raise ValueError(f"{axis} 红区须满足 0 ≤ 左端点 < 右端点 ≤ 1。") from error
+    return windows
+
+
+def _clip_regions(phase, windows):
+    left, right = phase
     regions = {}
     for name, (lo, hi) in windows.items():
         if name == "y0":
@@ -72,7 +108,23 @@ def _clip_regions(phase, red_windows):
     return regions
 
 
-def adjust_reference_window(record, window, *, confirmed_phase=None, red_windows=None):
+def _shoulder_window_ns(record, y1_start_phase):
+    widths = [pulse["width50_ns"] for pulse in record.pulses]
+    knees = [knee for pulse in record.pulses if (knee := _shoulder_knee_ns(pulse)) is not None]
+    if not knees or len(knees)*3 < len(widths)*2:
+        return None
+    shoulder = float(np.median(knees))
+    right = min(shoulder + Y0_SHOULDER_LENGTH_NS, y1_start_phase * min(widths))
+    # A short pulse can reach y1 as the rising edge slows down. Include the
+    # nearby approach to the shoulder only as needed to keep enough samples.
+    min_length = MIN_REGION_SAMPLES * max(pulse_sample_intervals_ns(record))
+    left = min(shoulder, right - min_length)
+    if left < max(0., shoulder - Y0_APPROACH_LENGTH_NS):
+        return None
+    return left, right
+
+
+def adjust_reference_window(record, window, *, confirmed_phase=None, red_windows=None, auto_y0=False):
     """Apply the blue reference geometry to a window prepared by the evaluator."""
     automatic = window.get("automatic_phase")
     ramps = [_ramp_end(pulse) for pulse in record.pulses] if automatic is not None else []
@@ -88,7 +140,15 @@ def adjust_reference_window(record, window, *, confirmed_phase=None, red_windows
     confirmed = confirmed_phase is not None or window.get("confirmed", False)
     manual_phase = window["phase"] if confirmed_phase is None else confirmed_phase
     phase = validate_phase_window(manual_phase if confirmed else automatic)
-    regions = _clip_regions(phase, red_windows)
+    observation = _observation_windows(red_windows)
+    regions = _clip_regions(phase, observation)
+    if auto_y0:
+        y0_ns = _shoulder_window_ns(record, observation["y1"][0])
+        regions["y0"] = None
+        if y0_ns is not None:
+            width = float(np.median([pulse["width50_ns"] for pulse in record.pulses]))
+            regions["y0"] = tuple(value/width for value in y0_ns)
+        window = dict(window, alignment_y0_ns=y0_ns)
     bands = window.get("sensitivity_phase_bands")
     scenarios = [phase]
     sensitivity_available = bool(window.get("sensitivity_available") and bands is not None)
@@ -122,11 +182,11 @@ def adjust_reference_window(record, window, *, confirmed_phase=None, red_windows
                 alignment_ramp_supported=confirmed or len(ramp_ends)*3 >= len(record.pulses)*2)
 
 
-def _level(pulse, interval):
+def _level(pulse, interval, *, in_ns=False):
     if interval is None:
         return None
-    phase = pulse["time_ns"]/pulse["width50_ns"]
-    values = pulse["voltage_v"][(phase >= interval[0]) & (phase <= interval[1])]
+    positions = pulse["time_ns"] if in_ns else pulse["time_ns"]/pulse["width50_ns"]
+    values = pulse["voltage_v"][(positions >= interval[0]) & (positions <= interval[1])]
     if len(values) < MIN_REGION_SAMPLES:
         return None
     return float(np.median(values)-pulse["baseline_v"])
@@ -176,7 +236,10 @@ def assess_alignment(record, report, *, tolerance_pct=DEFAULT_ALIGNMENT_TOLERANC
         profiles.append(block_levels/np.median(block_levels))
         areas = {}
         for axis in AXIS_LABELS:
-            height = _level(pulse, windows[axis])
+            if axis == "y0" and "alignment_y0_ns" in window:
+                height = _level(pulse, window["alignment_y0_ns"], in_ns=True)
+            else:
+                height = _level(pulse, windows[axis])
             error = 100.*(height-reference)/reference if height is not None and reference is not None else None
             areas[axis] = dict(level_v=height, error_pct=error)
         if any(area["error_pct"] is None for area in areas.values()):
@@ -222,6 +285,9 @@ def assess_alignment(record, report, *, tolerance_pct=DEFAULT_ALIGNMENT_TOLERANC
                   stop_basis="blue_reference_alignment_v1")
     if damaged:
         result["reason"] = "脉冲提前跌落或出现深凹陷，请核对保持期。"
+    elif "alignment_y0_ns" in window and any(pulse["areas"]["y0"]["level_v"] is None
+                                             for pulse in pulse_regions.values()):
+        result["reason"] = "y0 左肩定位或采样不足。请核对波形，或在红区参数中手动设置 y0。"
     elif not ramp_supported:
         result["reason"] = "上升斜坡终点不稳定，请在图上确认保持期。"
     elif missing:
