@@ -29,8 +29,9 @@ OBSERVATION_WINDOWS = {
 }
 RAMP_SEARCH_END = OBSERVATION_WINDOWS["y1"][0]
 MIN_REGION_SAMPLES = 3
-Y0_SHOULDER_LENGTH_NS = 6.
-Y0_APPROACH_LENGTH_NS = 2.
+Y0_MIN_TARGET_LENGTH_NS = 6.
+Y0_WIDTH_FRACTION = .035
+Y0_BEFORE_KNEE_FRACTION = .15
 
 
 def _ramp_end(pulse):
@@ -114,12 +115,16 @@ def _shoulder_window_ns(record, y1_start_phase):
     if not knees or len(knees)*3 < len(widths)*2:
         return None
     shoulder = float(np.median(knees))
-    right = min(shoulder + Y0_SHOULDER_LENGTH_NS, y1_start_phase * min(widths))
-    # A short pulse can reach y1 as the rising edge slows down. Include the
-    # nearby approach to the shoulder only as needed to keep enough samples.
+    before = Y0_BEFORE_KNEE_FRACTION
+    after = 1. - before
+    y1_start_ns = y1_start_phase * min(widths)
+    target_length = max(Y0_MIN_TARGET_LENGTH_NS, Y0_WIDTH_FRACTION * float(np.median(widths)))
+    length = min(target_length, (y1_start_ns - shoulder) / after)
+    # At the rise crossing, use the remaining length on the shoulder side.
+    left = max(0., shoulder - before * length)
+    right = min(y1_start_ns, left + length)
     min_length = MIN_REGION_SAMPLES * max(pulse_sample_intervals_ns(record))
-    left = min(shoulder, right - min_length)
-    if left < max(0., shoulder - Y0_APPROACH_LENGTH_NS):
+    if right - left < min_length:
         return None
     return left, right
 

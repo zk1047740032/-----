@@ -74,13 +74,19 @@ class ReferenceAlignmentTests(unittest.TestCase):
 
     def test_auto_y0_locates_and_locks_nanosecond_window(self):
         short = capture(1, width=100)
-        long = capture(2, width=700)
+        long = capture(2, width=800)
         initial = evaluate_shape_record(short, auto_y0=True)
         wide = evaluate_shape_record(long, auto_y0=True)
         left, right = initial["window"]["alignment_y0_ns"]
-        self.assertGreater(left, 2.)
+        self.assertGreaterEqual(left, 0.)
         self.assertLess(right, 11.)
-        np.testing.assert_allclose(wide["window"]["alignment_y0_ns"], (left, right), atol=.3)
+        wide_left, wide_right = wide["window"]["alignment_y0_ns"]
+        short_knee = left + .15 * (right - left)
+        wide_width = np.median([pulse["width50_ns"] for pulse in long.pulses])
+        self.assertEqual(wide_left, 0.)
+        self.assertLess(wide_left, short_knee)
+        self.assertGreater(wide_right, short_knee)
+        self.assertAlmostEqual(wide_right - wide_left, .035 * wide_width)
 
         later_hold = evaluate_shape_record(short, auto_y0=True, confirmed_phase=(.14, .755))
         self.assertEqual(later_hold["window"]["alignment_y0_ns"], (left, right))
@@ -113,11 +119,23 @@ class ReferenceAlignmentTests(unittest.TestCase):
         pulse, = record.pulses
         report = evaluate_shape_record(record, auto_y0=True)
         window = report["window"]
-        left, _ = window["alignment_y0_ns"]
+        left, right = window["alignment_y0_ns"]
         bend = 7. - pulse["timing_start_s"] * 1e9
-        self.assertAlmostEqual(left, bend, delta=.25)
+        knee = left + .15 * (right - left)
+        self.assertAlmostEqual(right - left, 6.)
+        self.assertLess(left, bend)
+        self.assertGreater(right, bend)
+        self.assertAlmostEqual(knee, bend, delta=.25)
         stable_phase, _ = window["alignment_ramp"]["estimated_range"]
-        self.assertGreater(stable_phase * pulse["width50_ns"], left + 4.)
+        self.assertGreater(stable_phase * pulse["width50_ns"], knee + 4.)
+
+        y1_start_ns = knee + 2.55
+        y1_start_phase = y1_start_ns / pulse["width50_ns"]
+        shorter = evaluate_shape_record(record, auto_y0=True, red_windows={"y1": (y1_start_phase, .23)})
+        short_left, short_right = shorter["window"]["alignment_y0_ns"]
+        self.assertAlmostEqual(short_right, y1_start_ns)
+        self.assertAlmostEqual(short_right - short_left, 3.)
+        self.assertAlmostEqual(short_left + .15 * (short_right - short_left), knee)
 
     def test_thresholds_reclassify_same_numbers_without_another_capture(self):
         record = capture(1, -.12)
