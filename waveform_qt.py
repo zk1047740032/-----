@@ -470,7 +470,7 @@ class WaveformWindow(W.QMainWindow):
         algorithm_header = W.QHBoxLayout()
         algorithm_header.addWidget(label("算法参数", "section"))
         algorithm_header.addStretch()
-        self.red_region_button = W.QPushButton("红区参数…")
+        self.red_region_button = W.QPushButton("算法参数...")
         self.red_region_button.clicked.connect(self.edit_red_parameters)
         algorithm_header.addWidget(self.red_region_button)
         fields.addLayout(algorithm_header)
@@ -481,13 +481,13 @@ class WaveformWindow(W.QMainWindow):
         test_grid.setVerticalSpacing(5)
         test_grid.setColumnStretch(1, 1)
         test_grid.setColumnStretch(2, 1)
-        test_grid.addWidget(label("重频 (kHz)", "muted"), 0, 1)
-        test_grid.addWidget(label("脉宽 (ns)", "muted"), 0, 2)
+        test_grid.addWidget(label("脉宽 (ns)", "muted"), 0, 1)
+        test_grid.addWidget(label("重频 (kHz)", "muted"), 0, 2)
         self.frequencies, self.widths = [], []
         for row, name in enumerate(("起始", "终止", "步进"), 1):
             test_grid.addWidget(label(name), row, 0)
             for column, (axis, defaults, widgets) in enumerate((
-                ("重频", DEFAULT_FREQUENCY, self.frequencies), ("脉宽", DEFAULT_WIDTH, self.widths)
+                ("脉宽", DEFAULT_WIDTH, self.widths), ("重频", DEFAULT_FREQUENCY, self.frequencies)
             ), 1):
                 spin = W.QSpinBox(minimum=1, maximum=999_999, value=defaults[row - 1])
                 spin.setAccessibleName(f"{name}{axis}")
@@ -509,9 +509,16 @@ class WaveformWindow(W.QMainWindow):
         for button in (self.start_button, self.stop_button, self.single_button):
             actions.addWidget(button, 1)
         layout.addLayout(actions)
+
+        secondary_actions = W.QHBoxLayout()
+        secondary_actions.setSpacing(7)
+        self.single_adjust_button = W.QPushButton("单次调整")
+        self.single_adjust_button.setEnabled(False)
         self.open_button = W.QPushButton("打开波形文件…")
         self.open_button.clicked.connect(self.open_waveform)
-        layout.addWidget(self.open_button)
+        secondary_actions.addWidget(self.single_adjust_button, 1)
+        secondary_actions.addWidget(self.open_button, 1)
+        layout.addLayout(secondary_actions)
         return panel
 
     @staticmethod

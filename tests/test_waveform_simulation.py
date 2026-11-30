@@ -73,12 +73,12 @@ class SimulationTests(unittest.TestCase):
         self.assertEqual(len(measurement.report["flatness"]["pulses"]), 3)
         self.assertEqual(measurement.pulse["number"], measurement.report["shape"]["representative_pulse"])
 
-    def test_scan_steps_through_width_before_frequency_and_stops(self):
+    def test_scan_steps_through_frequency_before_width_and_stops(self):
         settings = settings_for()
-        first_frequency, next_frequency = settings.frequencies[:2]
-        first_width = settings.widths[0]
-        expected = [(first_frequency, width) for width in settings.widths]
-        expected.append((next_frequency, first_width))
+        first_frequency = settings.frequencies[0]
+        first_width, next_width = settings.widths[:2]
+        expected = [(frequency, first_width) for frequency in settings.frequencies]
+        expected.append((first_frequency, next_width))
         stop_after = len(expected)
         cancelled = Event()
         points = []

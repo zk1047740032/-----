@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass
 from functools import cache
-from itertools import product
 from math import ceil, isfinite
 from pathlib import Path
 
@@ -177,7 +176,8 @@ def run_evaluation(settings: SimulationSettings | FileEvaluationSettings | Scope
     evaluated = 0
     simulated = isinstance(settings, SimulationSettings)
     source_file = settings.source_file if isinstance(settings, FileEvaluationSettings) else None
-    conditions = product(settings.frequencies, settings.widths) if simulated else (None,)
+    conditions = ((frequency, width) for width in settings.widths
+                  for frequency in settings.frequencies) if simulated else (None,)
     try:
         rng = np.random.default_rng() if simulated else None
         for index, point in enumerate(conditions, 1):
