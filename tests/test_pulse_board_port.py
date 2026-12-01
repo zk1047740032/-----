@@ -47,6 +47,12 @@ class PulseBoardPortTests(unittest.TestCase):
             call.reset_input_buffer(), call.write(shape_request), call.read(22),
         ])
 
+    def test_read_state_sends_the_documented_empty_query(self):
+        reply = self.board.read_state()
+        self.assertEqual(reply, STATE)
+        self.assertEqual(reply.y_values, (0x89AB, 0x0D0A, 0xFF00))
+        self.serial.write.assert_called_once_with(bytes.fromhex("57 00 00 12 00 12 12 0D 0A"))
+
     def test_numeric_y_values_use_high_byte_first_and_fixed_index_d(self):
         request = bytes.fromhex("57 00 00 42 08 04 B0 06 A4 09 60 00 78 89 4D 0D 0A")
         self.serial.read.return_value = bytes.fromhex(

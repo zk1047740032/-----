@@ -1,3 +1,4 @@
+from concurrent.futures import CancelledError
 from datetime import datetime, timezone
 from io import BytesIO
 from threading import Event
@@ -15,9 +16,59 @@ PREAMBLE = (b':WFMOUTPRE:BYT_NR 2;BIT_NR 16;ENCDG BINARY;BN_FMT RI;BYT_OR MSB;'
             b'WFID "Ch2, DC coupling, 20 points, Sample mode";NR_PT 20;PT_FMT Y;XUNIT "s";'
             b'XINCR 2E-9;XZERO -8E-9;PT_OFF 0;YUNIT "V";YMULT 0.002;YOFF 10;YZERO 0.13;:CURVE ')
 DISPLAY_QUERY = b"HORIZONTAL:SCALE?;:CH2:SCALE?;POSITION?;OFFSET?\n"
+ACQUISITION_SETTINGS = b":ACQUIRE:MODE AVERAGE;:ACQUIRE:STOPAFTER RUNSTOP;:ACQUIRE:STATE 1\n"
+START_SEQUENCE = (b"ACQUIRE:STATE STOP;:ACQUIRE:MODE SAMPLE;:ACQUIRE:STOPAFTER SEQUENCE;"
+                  b":ACQUIRE:STATE RUN\n")
+RESTORE_ACQUISITION = (b"ACQUIRE:STATE STOP;:ACQUIRE:MODE AVERAGE;:ACQUIRE:STOPAFTER RUNSTOP;"
+                       b":ACQUIRE:STATE RUN\n")
 
 
 class ScopeCaptureTests(unittest.TestCase):
+    def test_fresh_frames_have_sequence_ids_and_restore_acquisition(self):
+        waveform = b"20\n" + PREAMBLE + b"#240" + bytes(40) + b"\n40e-9;0.5;0;0\n"
+        sequence = ACQUISITION_SETTINGS + b":ACQUIRE:STATE 0\n:ACQUIRE:NUMACQ 1\n" + waveform
+        socket = Mock()
+        scope = ScopeConnection(socket, BytesIO(sequence * 2))
+        first = scope.read_fresh_frame(Event())
+        second = scope.read_fresh_frame(Event())
+        self.assertEqual((first.acquisition_id, second.acquisition_id), (1, 2))
+        np.testing.assert_array_equal(first.voltage_v, second.voltage_v)
+        commands = [item.args[0] for item in socket.sendall.call_args_list]
+        self.assertEqual(commands.count(START_SEQUENCE), 2)
+        self.assertEqual(commands.count(RESTORE_ACQUISITION), 2)
+        self.assertLess(commands.index(b"ACQUIRE:NUMACQ?\n"), commands.index(b"WAVFRM?\n"))
+
+    def test_a_stopped_sequence_with_no_new_capture_does_not_read_the_old_frame(self):
+        socket = Mock()
+        scope = ScopeConnection(socket, BytesIO(ACQUISITION_SETTINGS + b"0\n0\n"))
+        with self.assertRaisesRegex(ValueError, "没有完成新采集"):
+            scope.read_fresh_frame(Event())
+        commands = [item.args[0] for item in socket.sendall.call_args_list]
+        self.assertNotIn(b"WAVFRM?\n", commands)
+        self.assertEqual(commands[-1], RESTORE_ACQUISITION)
+
+    def test_cancelled_sequence_restores_acquisition(self):
+        cancelled = Event()
+
+        def send(command):
+            if command == START_SEQUENCE:
+                cancelled.set()
+
+        socket = Mock()
+        socket.sendall.side_effect = send
+        scope = ScopeConnection(socket, BytesIO(ACQUISITION_SETTINGS))
+        with self.assertRaises(CancelledError):
+            scope.read_fresh_frame(cancelled)
+        self.assertEqual(socket.sendall.call_args.args, (RESTORE_ACQUISITION,))
+
+    def test_partial_sequence_reply_restores_settings_and_discards_socket(self):
+        socket = Mock()
+        scope = ScopeConnection(socket, BytesIO(ACQUISITION_SETTINGS + b"0"))
+        with self.assertRaisesRegex(ValueError, "缺少换行"):
+            scope.read_fresh_frame(Event())
+        self.assertFalse(scope.stream_usable)
+        self.assertEqual(socket.sendall.call_args.args, (RESTORE_ACQUISITION,))
+
     def test_signed_binary_frame_uses_its_own_scaling_and_consumes_terminator(self):
         raw = np.array([0x0D0A, -1, -32768, 10, 13] * 4, dtype=">i2")
         response = BytesIO(PREAMBLE + b"#240" + raw.tobytes() + b"\r\nnext response\n")

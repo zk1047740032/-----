@@ -184,11 +184,13 @@ class LevelingSession:
                         and not item["geometry_recovered"] and item["geometry_valid"]))
         self.best = min(eligible, key=rank, default=None)
 
-    def start(self, record, report, shape=None):
+    def start(self, record, report, shape=None, *, acquisition_id=None):
         if self.window is not None:
             raise ValueError("本轮已开始。请新建一轮以更换基准。")
         shape = shape or report["shape"]
         obs = measurement(record, report, shape)
+        if acquisition_id is not None:
+            obs["acquisition_id"] = acquisition_id
         self.window = deepcopy(report["window"])
         self.thresholds = deepcopy(obs["thresholds"])
         self._record(obs, action("start"))
@@ -219,7 +221,12 @@ class LevelingSession:
         return self.snapshot()
 
     def _check_context(self, obs, window):
-        if obs["fingerprint"] in self._seen or obs["voltage_fingerprint"] in self._seen_voltages:
+        last_acquisition = self.history[-1].get("acquisition_id")
+        if last_acquisition is not None:
+            acquisition = obs.get("acquisition_id")
+            if acquisition is None or acquisition <= last_acquisition:
+                raise ValueError("示波器未返回本次新采集，无法继续复评。")
+        elif obs["fingerprint"] in self._seen or obs["voltage_fingerprint"] in self._seen_voltages:
             raise ValueError("这份波形已用于本轮。请选择本次新采集的文件。")
         self._check_window(window)
         if obs["thresholds"] != self.thresholds:
@@ -396,11 +403,13 @@ class LevelingSession:
                   action("capture"))
         return self.snapshot()
 
-    def observe(self, record, report, shape=None, *, applied=True):
+    def observe(self, record, report, shape=None, *, applied=True, acquisition_id=None):
         if self.window is None or self.next_action is None:
             raise ValueError("当前没有待复评动作，请先开始新一轮。")
         shape = shape or report["shape"]
         obs = measurement(record, report, shape)
+        if acquisition_id is not None:
+            obs["acquisition_id"] = acquisition_id
         self._check_context(obs, report["window"])
         if self.pending_move and not applied:
             raise ValueError("这一步已执行，请载入调整后的新采集。")

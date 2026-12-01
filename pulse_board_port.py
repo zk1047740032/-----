@@ -1,5 +1,6 @@
-"""Serial transport for the pulse board's two documented write commands."""
+"""Serial transport for pulse-board settings and readback."""
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 import re
 from struct import Struct
@@ -11,6 +12,7 @@ from serial import EIGHTBITS, PARITY_NONE, STOPBITS_ONE, Serial
 BOARD_BAUDRATE = 115_200
 SHAPE_INDEX_D = 120
 SHAPE_REGISTER_MAX = 0xFFFF
+SHAPE_BYTEORDER = "big"  # Provisional until verified on the pulse board.
 FRAME_PREFIX = b"\x57\x00\x00"
 FRAME_END = b"\r\n"
 STATUS_COMMAND = 0x32
@@ -28,6 +30,20 @@ class PulseBoardState:
     y1: bytes
     y2: bytes
     index_d: bytes
+
+    @property
+    def y_values(self) -> tuple[int, int, int]:
+        return tuple(int.from_bytes(value, SHAPE_BYTEORDER) for value in (self.y0, self.y1, self.y2))
+
+    @property
+    def timing(self) -> tuple[bytes, bytes, int]:
+        return self.frequency, self.pulse_width, self.trigger
+
+
+class PulseBoardReadbackError(OSError):
+    def __init__(self, message, state: PulseBoardState):
+        super().__init__(message)
+        self.state = state
 
 
 def _frame(command: int, parameters: bytes) -> bytes:
@@ -64,6 +80,9 @@ class PulseBoardPort:
         with self._lock:
             self._serial.close()
 
+    def read_state(self) -> PulseBoardState:
+        return PulseBoardState(*STATUS_FIELDS.unpack(self._exchange(0x12, b"")))
+
     def set_timing_raw(self, frequency: bytes, pulse_width: bytes, *,
                        trigger: int, save_flag: int) -> PulseBoardState:
         if trigger not in (0, 1):
@@ -71,33 +90,40 @@ class PulseBoardPort:
         timing = _register_bytes(frequency, pulse_width) + bytes((trigger,))
         return self._set_parameters(0x22, timing + bytes((save_flag,)), slice(0, 5), timing)
 
-    def set_shape_raw(self, y0: bytes, y1: bytes, y2: bytes, index_d: bytes) -> PulseBoardState:
+    def set_shape_raw(self, y0: bytes, y1: bytes, y2: bytes, index_d: bytes, *, cancelled=None) -> PulseBoardState:
         shape = _register_bytes(y0, y1, y2, index_d)
-        return self._set_parameters(0x42, shape, slice(5, 13), shape)
+        return self._set_parameters(0x42, shape, slice(5, 13), shape, cancelled=cancelled)
 
     def set_shape(self, y0: int, y1: int, y2: int) -> PulseBoardState:
         values = (y0, y1, y2, SHAPE_INDEX_D)
         if any(not isinstance(value, int) or not 0 <= value <= SHAPE_REGISTER_MAX for value in values):
             raise ValueError(f"y0、y1、y2 须为 0–{SHAPE_REGISTER_MAX} 的整数。")
-        # The 1100 protocol example uses high-byte-first values. Verify this on the pulse board.
-        return self.set_shape_raw(*(value.to_bytes(2, "big") for value in values))
+        return self.set_shape_raw(*(value.to_bytes(2, SHAPE_BYTEORDER) for value in values))
 
     def _set_parameters(self, command: int, parameters: bytes, readback: slice,
-                        expected: bytes) -> PulseBoardState:
-        request = _frame(command, parameters)
-        reply_size = STATUS_FIELDS.size + 9
-        with self._lock:
-            self._serial.reset_input_buffer()
-            if self._serial.write(request) != len(request):
-                raise OSError(f"脉冲板 0x{command:02X} 指令未完整写入，设置结果未知。")
-            reply = self._serial.read(reply_size)
-        if len(reply) != reply_size:
-            raise TimeoutError(f"脉冲板 0x{command:02X} 应答超时（收到 {len(reply)}/{reply_size} 字节），设置结果未知。")
-        status = reply[5:-4]
-        if reply != _frame(STATUS_COMMAND, status):
-            raise OSError(f"脉冲板 0x{command:02X} 应答帧格式或校验错误，设置结果未知。")
+                        expected: bytes, *, cancelled=None) -> PulseBoardState:
+        status = self._exchange(command, parameters, cancelled=cancelled)
+        state = PulseBoardState(*STATUS_FIELDS.unpack(status))
         actual = status[readback]
         if actual != expected:
-            raise OSError(f"脉冲板 0x{command:02X} 回读与下发值不一致"
-                          f"（发送 {expected.hex(' ')}，回读 {actual.hex(' ')}）。")
-        return PulseBoardState(*STATUS_FIELDS.unpack(status))
+            raise PulseBoardReadbackError(f"脉冲板 0x{command:02X} 回读与下发值不一致"
+                                          f"（发送 {expected.hex(' ')}，回读 {actual.hex(' ')}）。", state)
+        return state
+
+    def _exchange(self, command: int, parameters: bytes, *, cancelled=None) -> bytes:
+        request = _frame(command, parameters)
+        reply_size = STATUS_FIELDS.size + 9
+        unknown = "" if command == 0x12 else "，设置结果未知"
+        with self._lock:
+            self._serial.reset_input_buffer()
+            if cancelled is not None and cancelled.is_set():
+                raise CancelledError
+            if self._serial.write(request) != len(request):
+                raise OSError(f"脉冲板 0x{command:02X} 指令未完整写入{unknown}。")
+            reply = self._serial.read(reply_size)
+        if len(reply) != reply_size:
+            raise TimeoutError(f"脉冲板 0x{command:02X} 应答超时（收到 {len(reply)}/{reply_size} 字节）{unknown}。")
+        status = reply[5:-4]
+        if reply != _frame(STATUS_COMMAND, status):
+            raise OSError(f"脉冲板 0x{command:02X} 应答帧格式或校验错误{unknown}。")
+        return status

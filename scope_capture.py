@@ -1,9 +1,11 @@
 """Read synchronized Tektronix waveform frames over the SCPI socket server."""
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from math import isfinite
+from time import monotonic
 
 import numpy as np
 
@@ -14,6 +16,7 @@ SCOPE_PORT = 4000
 SCOPE_CHANNEL = "CH2"
 SCOPE_VERTICAL_DIVISIONS = 8
 SCOPE_TIMEOUT_S = 3.0
+SCOPE_SEQUENCE_TIMEOUT_S = 5.0
 MAX_SCOPE_POINTS = 1_000_000
 MAX_TEXT_BYTES = 512
 MAX_PREAMBLE_BYTES = 4096
@@ -30,6 +33,7 @@ class ScopeFrame:
     pulse_view_ns: tuple[float, float] | None = None
     vertical_scale_v: float | None = None
     voltage_range_v: tuple[float, float] | None = None
+    acquisition_id: int | None = None
 
 
 @lru_cache(maxsize=2)
@@ -157,19 +161,30 @@ class ScopeConnection:
         self.connection = connection
         self.stream = stream
         self.stop_point = None
+        self.stream_usable = True
+        self._acquisition_id = 0
 
     def send(self, command):
-        self.connection.sendall((command + "\n").encode("ascii"))
+        try:
+            self.connection.sendall((command + "\n").encode("ascii"))
+        except OSError:
+            self.stream_usable = False
+            raise
 
     def query(self, command):
         self.send(command)
         try:
             raw = self.stream.readline(MAX_TEXT_BYTES + 1)
-        except TimeoutError as error:
-            raise TimeoutError(f"查询 {command} 超时。") from error
+        except OSError as error:
+            self.stream_usable = False
+            if isinstance(error, TimeoutError):
+                raise TimeoutError(f"查询 {command} 超时。") from error
+            raise
         if not raw:
+            self.stream_usable = False
             raise ConnectionError("示波器已断开连接。")
         if len(raw) > MAX_TEXT_BYTES or not raw.endswith(b"\n"):
+            self.stream_usable = False
             raise ValueError(f"{command} 应答过长或缺少换行。")
         return raw.decode("ascii", errors="replace").strip()
 
@@ -187,6 +202,65 @@ class ScopeConnection:
         if selected not in ("ON", "1"):
             raise ValueError(f"请在示波器上开启 {SCOPE_CHANNEL} 并运行采集。")
         self.send(f"DATA:SOURCE {SCOPE_CHANNEL};:DATA:ENCDG RIBINARY;:DATA:WIDTH 2;:DATA:START 1")
+
+    @staticmethod
+    def _acquiring(reply):
+        state = reply.rpartition(" ")[-1].upper()
+        if state in ("0", "STOP", "OFF"):
+            return False
+        if state in ("1", "RUN", "ON"):
+            return True
+        raise ValueError("示波器返回的采集状态无效。")
+
+    def read_fresh_frame(self, cancelled):
+        """Trigger one new sequence on this socket and restore the previous acquisition settings."""
+        if cancelled.is_set():
+            raise CancelledError
+        settings = self.query("ACQUIRE:MODE?;:ACQUIRE:STOPAFTER?;:ACQUIRE:STATE?")
+        try:
+            mode, stop_after, state = settings.upper().split(";")
+        except ValueError as error:
+            raise ValueError("示波器返回的采集设置无效。") from error
+        mode = mode.strip().rpartition(" ")[-1]
+        stop_after = stop_after.strip().rpartition(" ")[-1]
+        if mode not in ("SAMPLE", "PEAKDETECT", "HIRES", "AVERAGE", "ENVELOPE") or stop_after not in (
+                "RUNSTOP", "SEQUENCE"):
+            raise ValueError("示波器返回的采集模式或停止方式无效。")
+        restore = "RUN" if self._acquiring(state.strip()) else "STOP"
+        if cancelled.is_set():
+            raise CancelledError
+        try:
+            self.send("ACQUIRE:STATE STOP;:ACQUIRE:MODE SAMPLE;:ACQUIRE:STOPAFTER SEQUENCE;:ACQUIRE:STATE RUN")
+            deadline = monotonic() + SCOPE_SEQUENCE_TIMEOUT_S
+            while True:
+                if cancelled.is_set():
+                    raise CancelledError
+                if monotonic() >= deadline:
+                    raise ValueError("等待示波器新采集超时，请检查触发。")
+                if not self._acquiring(self.query("ACQUIRE:STATE?")):
+                    break
+                cancelled.wait(0.05)
+            if cancelled.is_set():
+                raise CancelledError
+            count = self.query("ACQUIRE:NUMACQ?").rpartition(" ")[-1]
+            if not count.isdecimal() or int(count) < 1:
+                raise ValueError("示波器本次序列没有完成新采集。")
+            if cancelled.is_set():
+                raise CancelledError
+            try:
+                frame = self.read_frame()
+            except (OSError, ValueError):
+                self.stream_usable = False
+                raise
+        finally:
+            try:
+                self.send(f"ACQUIRE:STATE STOP;:ACQUIRE:MODE {mode};:ACQUIRE:STOPAFTER {stop_after};"
+                          f":ACQUIRE:STATE {restore}")
+            except OSError as error:
+                self.stream_usable = False
+                raise OSError(f"示波器采集设置恢复失败。{error}") from error
+        self._acquisition_id += 1
+        return replace(frame, acquisition_id=self._acquisition_id)
 
     def read_frame(self):
         # Record length may change on the front panel while a frame is requested.

@@ -16,7 +16,7 @@ from waveform_core.waveform_io import load_waveform
 
 DEFAULT_FREQUENCY = (50, 150, 10)
 DEFAULT_WIDTH = (100, 800, 50)
-DEFAULT_RAW_LIMIT = 20.0
+DEFAULT_RAW_LIMIT = 15.0
 MAX_CAPTURE_SAMPLES = 1_000_000
 TEMPLATE_INTERVAL_NS = 0.2
 TEMPLATE_PATH = Path(__file__).with_name("waveform_core") / "data" / "simulation_pulses.npz"
@@ -169,6 +169,18 @@ def run_simulation(settings, cancelled, on_measurement, *, interval_s=0.20):
     return run_evaluation(settings, cancelled, on_measurement, interval_s=interval_s)
 
 
+def evaluate_scope_frame(frame, thresholds, *, index=1, window=None, red_windows=None, auto_y0=False):
+    record = prepare_timed_waveform(frame.time_s, frame.voltage_v, sample_interval_s=frame.sample_interval_s)
+    report = evaluate_shape_record(record, window=window, red_windows=red_windows, auto_y0=auto_y0, **thresholds)
+    pulse = _representative_pulse(record, report)
+    geometry = tuple((p["timing_start_s"] * 1e9, p["width50_ns"]) for p in record.pulses)
+    return record, Measurement(index, None, None, report, pulse, scope_pulse_geometry=geometry)
+
+
+def _representative_pulse(record, report):
+    return next(pulse for pulse in record.pulses if pulse["number"] == report["shape"]["representative_pulse"])
+
+
 def run_evaluation(settings: SimulationSettings | FileEvaluationSettings | ScopeEvaluationSettings,
                    cancelled, on_measurement, *, interval_s=0.20):
     """Evaluate in the calling thread and publish each completed measurement."""
@@ -184,32 +196,26 @@ def run_evaluation(settings: SimulationSettings | FileEvaluationSettings | Scope
             if cancelled.wait(interval_s if index > 1 else 0):
                 return SimulationOutcome("stopped", evaluated)
             condition = point
-            if simulated:
-                frequency, width = condition
-                time_s, voltage_v = simulate_capture(frequency, width, int(rng.integers(2**32)))
-                record = prepare_timed_waveform(time_s, voltage_v, point=condition)
+            if isinstance(settings, ScopeEvaluationSettings):
+                _, measurement = evaluate_scope_frame(settings.frame, settings.thresholds, index=index,
+                                                      red_windows=settings.red_windows, auto_y0=settings.auto_y0)
             else:
-                frequency = width = None
-                if source_file is not None:
-                    time_s, voltage_v, interval = load_waveform(source_file)
+                if simulated:
+                    frequency, width = condition
+                    time_s, voltage_v = simulate_capture(frequency, width, int(rng.integers(2**32)))
+                    record = prepare_timed_waveform(time_s, voltage_v, point=condition)
                 else:
-                    frame = settings.frame
-                    time_s, voltage_v, interval = frame.time_s, frame.voltage_v, frame.sample_interval_s
-                record = prepare_timed_waveform(time_s, voltage_v, sample_interval_s=interval,
-                                                path=source_file)
-            report = evaluate_shape_record(record, red_windows=settings.red_windows, auto_y0=settings.auto_y0,
-                                           **settings.thresholds)
+                    frequency = width = None
+                    time_s, voltage_v, interval = load_waveform(source_file)
+                    record = prepare_timed_waveform(time_s, voltage_v, sample_interval_s=interval, path=source_file)
+                report = evaluate_shape_record(record, red_windows=settings.red_windows, auto_y0=settings.auto_y0,
+                                               **settings.thresholds)
+                measurement = Measurement(index, frequency, width, report, _representative_pulse(record, report),
+                                          source_file)
             if cancelled.is_set():
                 return SimulationOutcome("stopped", evaluated)
-            pulse = next(pulse for pulse in record.pulses
-                         if pulse["number"] == report["shape"]["representative_pulse"])
-            scope_pulse_geometry = ()
-            if isinstance(settings, ScopeEvaluationSettings):
-                scope_pulse_geometry = tuple((p["timing_start_s"] * 1e9, p["width50_ns"])
-                                             for p in record.pulses)
             evaluated = index
-            on_measurement(Measurement(index, frequency, width, report, pulse, source_file,
-                                       scope_pulse_geometry=scope_pulse_geometry))
+            on_measurement(measurement)
     except Exception as exc:
         return SimulationOutcome("failed", evaluated, str(exc) or type(exc).__name__, condition)
     return SimulationOutcome("completed", evaluated)

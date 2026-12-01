@@ -1,5 +1,6 @@
-"""Windows desktop frontend for square-wave evaluation."""
+"""Windows desktop frontend for square-wave evaluation and adjustment."""
 
+from contextlib import suppress
 from datetime import datetime
 from ipaddress import ip_address
 import json
@@ -11,14 +12,16 @@ from threading import Event, Lock
 from time import monotonic
 
 import pyqtgraph as pg
-from PySide6.QtCore import QEvent, QIODevice, QPointF, QRectF, QSaveFile, QStandardPaths, QThread, Qt, Signal
+from PySide6.QtCore import QEvent, QIODevice, QObject, QPointF, QRectF, QSaveFile, QStandardPaths, QThread, Qt, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QIcon, QIntValidator, QPainter, QPen,
                           QPolygonF, QTextCharFormat, QTextCursor)
 from PySide6 import QtWidgets as W
 from serial.tools.list_ports import comports
 
-from pulse_board_port import BOARD_BAUDRATE, SHAPE_INDEX_D, SHAPE_REGISTER_MAX, PulseBoardPort
+from main_board_port import MainBoardPort
+from pulse_board_port import SHAPE_INDEX_D, SHAPE_REGISTER_MAX, PulseBoardPort
 from scope_capture import SCOPE_CHANNEL, SCOPE_PORT, SCOPE_TIMEOUT_S, ScopeConnection
+from single_adjustment import SingleAdjustmentOutcome, SingleAdjustmentSettings, run_single_adjustment
 from waveform_core.hold_comparison import validate_phase_window
 from waveform_core.reference_alignment import (ALIGNMENT_TOLERANCE_EPS, AXIS_LABELS,
                                                DEFAULT_ALIGNMENT_TOLERANCE_PCT, OBSERVATION_WINDOWS,
@@ -266,6 +269,33 @@ class EvaluationThread(QThread):
         self.outcome = run_evaluation(self.settings, self.cancelled, self.measurement_ready.emit)
 
 
+class SingleAdjustmentTask(QObject):
+    progress = Signal(str)
+    y_confirmed = Signal(object)
+    measurement_ready = Signal(object, object)
+    finished = Signal()
+
+    def __init__(self, settings, pulse_board, main_board, parent):
+        super().__init__(parent)
+        self.settings = settings
+        self.pulse_board = pulse_board
+        self.main_board = main_board
+        self.cancelled = Event()
+        self.outcome = None
+
+    def run(self, scope):
+        self.outcome = run_single_adjustment(
+            self.settings, self.pulse_board, self.main_board, scope.read_fresh_frame, self.cancelled,
+            on_progress=self.progress.emit, on_y_confirmed=self.y_confirmed.emit,
+            on_measurement=self.measurement_ready.emit,
+        )
+        self.finished.emit()
+
+    def fail(self, message):
+        self.outcome = SingleAdjustmentOutcome("failed", message, y_values=self.settings.initial_y)
+        self.finished.emit()
+
+
 class ScopeThread(QThread):
     identified = Signal(str)
     frame_ready = Signal()
@@ -281,6 +311,9 @@ class ScopeThread(QThread):
         self._frame_lock = Lock()
         self._latest_frame = None
         self._frame_pending = False
+        self._task_lock = Lock()
+        self._task_ready = False
+        self._adjustment_task = None
         self.error = ""
 
     def run(self):
@@ -296,7 +329,16 @@ class ScopeThread(QThread):
                     if not self.live or self.cancelled.is_set():
                         return
                     scope.configure_waveform()
+                    with self._task_lock:
+                        self._task_ready = True
                     while not self.cancelled.is_set():
+                        with self._task_lock:
+                            task, self._adjustment_task = self._adjustment_task, None
+                        if task is not None:
+                            task.run(scope)
+                            if not scope.stream_usable:
+                                raise ConnectionError("新采集的通信中断，请重新连接示波器。")
+                            continue
                         started = monotonic()
                         self._publish_frame(scope.read_frame())
                         self.cancelled.wait(max(0., self.frame_period_s - (monotonic() - started)))
@@ -304,7 +346,19 @@ class ScopeThread(QThread):
             if not self.cancelled.is_set():
                 self.error = str(error) or type(error).__name__
         finally:
+            with self._task_lock:
+                self._task_ready = False
+                pending, self._adjustment_task = self._adjustment_task, None
+            if pending is not None:
+                pending.fail("示波器连接已结束，未能开始单次调整。")
             self.connection = None
+
+    def submit_adjustment(self, task):
+        # The live reader and the single-sequence task must share one socket owner.
+        with self._task_lock:
+            if not self._task_ready or self.cancelled.is_set() or self._adjustment_task is not None:
+                raise ConnectionError("示波器尚未就绪，请确认实时连接。")
+            self._adjustment_task = task
 
     def _publish_frame(self, frame):
         with self._frame_lock:
@@ -330,17 +384,27 @@ class ScopeThread(QThread):
 
 
 class BoardPortThread(QThread):
-    def __init__(self, port, parent):
+    def __init__(self, port, driver, parent, *, verify=False):
         super().__init__(parent)
         self.port = port
+        self.driver = driver
+        self.verify = verify
         self.connection = None
         self.error = ""
 
     def run(self):
+        connection = None
         try:
-            self.connection = PulseBoardPort(self.port)
+            connection = self.driver(self.port)
+            if self.verify:
+                connection.read_state()
         except (OSError, ValueError) as error:
             self.error = str(error)
+            if connection is not None:
+                with suppress(OSError):
+                    connection.close()
+        else:
+            self.connection = connection
 
 
 class BoardShapeThread(QThread):
@@ -348,11 +412,12 @@ class BoardShapeThread(QThread):
         super().__init__(parent)
         self.connection = connection
         self.values = values
+        self.state = None
         self.error = None
 
     def run(self):
         try:
-            self.connection.set_shape(*self.values)
+            self.state = self.connection.set_shape(*self.values)
         except (OSError, ValueError) as error:
             self.error = error
 
@@ -365,6 +430,9 @@ class WaveformWindow(W.QMainWindow):
         self.scope_thread = None
         self.board_thread = None
         self.board_connection = None
+        self.main_board_thread = None
+        self.main_board_connection = None
+        self.confirmed_y = None
         self.scope_frozen = False
         self.scope_evaluation_items = []
         self.scope_preview_range = None
@@ -445,18 +513,10 @@ class WaveformWindow(W.QMainWindow):
         self.scope_button = W.QPushButton("连接")
         self.scope_button.clicked.connect(self.connect_scope)
         connection.addRow("示波器 IP", self.field_with_buttons(self.scope_ip, self.scope_button))
-        self.board_port = W.QComboBox()
-        self.board_port.setAccessibleName("脉冲板口")
-        self.board_port.setMinimumWidth(0)
-        self.board_port.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
-        self.board_port.addItem("未选择", "")
-        self.board_refresh_button = W.QPushButton("刷新")
-        self.board_refresh_button.setAccessibleName("刷新串口列表")
-        self.board_refresh_button.clicked.connect(self.refresh_ports)
-        self.board_button = W.QPushButton("连接")
-        self.board_button.clicked.connect(self.connect_board)
-        connection.addRow("脉冲板口", self.field_with_buttons(
-            self.board_port, self.board_refresh_button, self.board_button))
+        self.board_port, self.board_refresh_button, self.board_button = self.add_board_row(
+            connection, "脉冲板", lambda: self.connect_serial_board(main=False))
+        self.main_board_port, self.main_board_refresh_button, self.main_board_button = self.add_board_row(
+            connection, "主控板", lambda: self.connect_serial_board(main=True))
         self.refresh_ports()
         documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
         self.screenshot_directory = W.QLineEdit(str((Path(documents) if documents else Path.home()) / "示波器截图"))
@@ -513,13 +573,27 @@ class WaveformWindow(W.QMainWindow):
         secondary_actions = W.QHBoxLayout()
         secondary_actions.setSpacing(7)
         self.single_adjust_button = W.QPushButton("单次调整")
-        self.single_adjust_button.setEnabled(False)
+        self.single_adjust_button.clicked.connect(self.start_single_adjustment)
         self.open_button = W.QPushButton("打开波形文件…")
         self.open_button.clicked.connect(self.open_waveform)
         secondary_actions.addWidget(self.single_adjust_button, 1)
         secondary_actions.addWidget(self.open_button, 1)
         layout.addLayout(secondary_actions)
         return panel
+
+    def add_board_row(self, form, name, connect):
+        port = W.QComboBox()
+        port.setAccessibleName(f"{name}口")
+        port.setMinimumWidth(0)
+        port.setSizePolicy(W.QSizePolicy.Policy.Ignored, W.QSizePolicy.Policy.Fixed)
+        port.addItem("未选择", "")
+        refresh = W.QPushButton("刷新")
+        refresh.setAccessibleName(f"刷新{name}串口列表")
+        refresh.clicked.connect(self.refresh_ports)
+        button = W.QPushButton("连接")
+        button.clicked.connect(connect)
+        form.addRow(f"{name}口", self.field_with_buttons(port, refresh, button))
+        return port, refresh, button
 
     @staticmethod
     def field_with_buttons(field, *buttons):
@@ -871,6 +945,7 @@ class WaveformWindow(W.QMainWindow):
             field = W.QLineEdit(str(default))
             field.setValidator(QIntValidator(0, SHAPE_REGISTER_MAX, field))
             field.setAccessibleName(axis)
+            field.textChanged.connect(self.invalidate_y_setup)
             self.y_inputs.append(field)
             axis_label = label(axis, "muted")
             axis_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -883,16 +958,20 @@ class WaveformWindow(W.QMainWindow):
         self.set_y_button.setAccessibleName("设置 y 值")
         self.set_y_button.clicked.connect(self.set_board_shape)
         metrics.addWidget(self.set_y_button)
+        self.y_setup_hint = label("请先在右侧设置 y 值。", "muted")
+        self.y_setup_hint.setWordWrap(True)
+        self.y_setup_hint.hide()
+        metrics.addWidget(self.y_setup_hint)
         metrics.addStretch()
         results = W.QWidget()
         results.setObjectName("resultFields")
         results.setLayout(metrics)
-        result_scroll = W.QScrollArea()
-        result_scroll.setFixedWidth(208)
-        result_scroll.setWidgetResizable(True)
-        result_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        result_scroll.setWidget(results)
-        content.addWidget(result_scroll)
+        self.results_scroll = W.QScrollArea()
+        self.results_scroll.setFixedWidth(208)
+        self.results_scroll.setWidgetResizable(True)
+        self.results_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.results_scroll.setWidget(results)
+        content.addWidget(self.results_scroll)
         layout.addLayout(content, 1)
         return panel
 
@@ -1022,52 +1101,98 @@ class WaveformWindow(W.QMainWindow):
             self.update_controls()
 
     def refresh_ports(self):
-        saved = self.board_port.currentData()
-        self.board_port.setToolTip("")
+        pickers = ((self.board_port, self.board_connection), (self.main_board_port, self.main_board_connection))
         try:
             ports = sorted(comports())
         except OSError as error:
-            self.board_port.setToolTip(f"串口列表读取失败。{error}")
+            for picker, _ in pickers:
+                picker.setToolTip(f"串口列表读取失败。{error}")
             return
-        self.board_port.clear()
-        self.board_port.addItem("未选择", "")
-        for port in ports:
-            self.board_port.addItem(port.device, port.device)
-        previous = self.board_port.findData(saved)
-        if previous >= 0:
-            self.board_port.setCurrentIndex(previous)
+        for picker, connection in pickers:
+            if connection is not None:
+                continue
+            saved = picker.currentData()
+            picker.setToolTip("")
+            picker.clear()
+            picker.addItem("未选择", "")
+            for port in ports:
+                picker.addItem(port.device, port.device)
+            previous = picker.findData(saved)
+            if previous >= 0:
+                picker.setCurrentIndex(previous)
 
-    def connect_board(self):
-        if self.board_thread is not None:
+    def connect_serial_board(self, *, main):
+        if self.worker is not None or self.board_thread is not None or self.main_board_thread is not None:
             return
-        if self.board_connection is not None:
-            self.disconnect_board()
+        if main:
+            name, picker = "主控板", self.main_board_port
+            connection, other = self.main_board_connection, self.board_connection
+        else:
+            name, picker = "脉冲板", self.board_port
+            connection, other = self.board_connection, self.main_board_connection
+        if connection is not None:
+            self.disconnect_serial_board(main=main)
             self.update_controls()
             return
-        port = self.board_port.currentData()
+        port = picker.currentData()
         if not port:
-            self.append_log("请先选择脉冲板串口。", level="warning")
-            self.board_port.setFocus()
+            self.append_log(f"请先选择{name}串口。", level="warning")
+            picker.setFocus()
             return
-
-        thread = BoardPortThread(port, self)
-        self.board_thread = thread
-        thread.finished.connect(self.finish_board_connection)
+        if other is not None and port.casefold() == other.port.casefold():
+            self.append_log("脉冲板和主控板需要选择不同的串口。", level="warning")
+            picker.setFocus()
+            return
+        thread = BoardPortThread(port, MainBoardPort if main else PulseBoardPort, self, verify=main)
+        if main:
+            self.main_board_thread = thread
+            thread.finished.connect(self.finish_main_board_connection)
+        else:
+            self.board_thread = thread
+            thread.finished.connect(self.finish_board_connection)
         self.update_controls()
         thread.start()
 
     def finish_board_connection(self):
-        thread = self.board_thread
-        self.board_thread = None
+        self.finish_serial_board_connection(main=False)
+
+    def finish_main_board_connection(self):
+        self.finish_serial_board_connection(main=True)
+
+    def finish_serial_board_connection(self, *, main):
+        if main:
+            name, thread = "主控板", self.main_board_thread
+            self.main_board_thread = None
+            self.main_board_connection = thread.connection
+        else:
+            name, thread = "脉冲板", self.board_thread
+            self.board_thread = None
+            self.board_connection = thread.connection
+            self.invalidate_y_setup()
         thread.deleteLater()
         if thread.connection is None:
-            self.append_log(f"脉冲板串口 {thread.port} 打开失败。{thread.error}", level="error")
+            self.append_log(f"{name}串口 {thread.port} 连接失败。{thread.error}", level="error")
         else:
-            self.board_connection = thread.connection
-            self.append_log(f"脉冲板串口 {thread.port} 已打开，板卡应答待验证。", level="success")
+            status = "已收到状态帧" if main else "已打开，等待设置 y 值"
+            self.append_log(f"{name}串口 {thread.port} {status}。", level="success")
         self.update_controls()
         if self.closing:
             self.close()
+
+    def invalidate_y_setup(self):
+        self.confirmed_y = None
+
+    def confirm_y_values(self, values):
+        for field, value in zip(self.y_inputs, values, strict=True):
+            field.setText(str(value))
+        self.confirmed_y = tuple(values)
+        self.y_setup_hint.hide()
+
+    def prompt_y_setup(self):
+        self.y_setup_hint.show()
+        self.y_inputs[0].setFocus()
+        self.results_scroll.ensureWidgetVisible(self.set_y_button)
+        self.append_log("请先在右侧设置 y 值。", level="warning")
 
     def set_board_shape(self):
         if not self.set_y_button.isEnabled():
@@ -1080,6 +1205,7 @@ class WaveformWindow(W.QMainWindow):
                 return
             value, _ = field.validator().locale().toInt(field.text())
             values.append(value)
+        self.invalidate_y_setup()
         thread = BoardShapeThread(self.board_connection, values, self)
         self.board_thread = thread
         thread.finished.connect(self.finish_board_shape)
@@ -1091,25 +1217,33 @@ class WaveformWindow(W.QMainWindow):
         self.board_thread = None
         thread.deleteLater()
         if thread.error is None:
-            y0, y1, y2 = thread.values
+            self.confirm_y_values(thread.state.y_values)
+            y0, y1, y2 = self.confirmed_y
             self.append_log(f"脉冲板回读一致。y0={y0}，y1={y1}，y2={y2}，index_d={SHAPE_INDEX_D}。", level="success")
         else:
             self.append_log(f"脉冲板 y 值设置失败。{thread.error}", level="error")
+            self.y_setup_hint.show()
         self.update_controls()
         if self.closing:
             self.close()
 
-    def disconnect_board(self):
-        connection = self.board_connection
+    def disconnect_serial_board(self, *, main):
+        name = "主控板" if main else "脉冲板"
+        connection = self.main_board_connection if main else self.board_connection
         if connection is None:
             return
+        if not main:
+            self.invalidate_y_setup()
         try:
             connection.close()
         except OSError as error:
-            self.append_log(f"关闭脉冲板串口 {connection.port} 失败。{error}", level="error")
+            self.append_log(f"关闭{name}串口 {connection.port} 失败。{error}", level="error")
             return
-        self.board_connection = None
-        self.append_log(f"已关闭脉冲板串口 {connection.port}。", level="system")
+        if main:
+            self.main_board_connection = None
+        else:
+            self.board_connection = None
+        self.append_log(f"已关闭{name}串口 {connection.port}。", level="system")
 
     def choose_screenshot_directory(self):
         directory = W.QFileDialog.getExistingDirectory(self, "选择示波器截图目录", self.screenshot_directory.text())
@@ -1118,14 +1252,16 @@ class WaveformWindow(W.QMainWindow):
 
     def update_controls(self):
         busy = self.worker is not None
+        adjusting = isinstance(self.worker, SingleAdjustmentTask)
         available = not busy and not self.closing
         simulated = self.simulation_toggle.isChecked()
         scope = self.scope_thread
         preview = scope is not None and scope.live and not scope.cancelled.is_set()
         can_freeze = preview and self.displayed_frame is not None
-        can_resume = self.scope_frozen and not self.closing
-        board_ready = available and self.board_thread is None
+        can_resume = self.scope_frozen and not self.closing and not adjusting
+        board_ready = available and self.board_thread is None and self.main_board_thread is None
         board_connected = self.board_connection is not None
+        main_board_connected = self.main_board_connection is not None
         self.form.setEnabled(not busy)
         self.simulation_toggle.setEnabled(available)
         self.scope_ip.setEnabled(scope is None)
@@ -1134,17 +1270,29 @@ class WaveformWindow(W.QMainWindow):
         action = "查询型号" if simulated else f"实时读取 {SCOPE_CHANNEL} 波形"
         self.scope_button.setToolTip("断开示波器连接。" if preview else f"通过 TCP {SCOPE_PORT} {action}。")
         self.scope_button.setEnabled(available and (scope is None or preview))
-        self.board_port.setEnabled(board_ready and not board_connected)
-        self.board_refresh_button.setEnabled(board_ready and not board_connected)
-        self.board_button.setEnabled(board_ready)
-        self.board_button.setText("断开" if board_connected else "连接")
-        self.board_button.setAccessibleName("断开脉冲板串口" if board_connected else "连接脉冲板串口")
+        for name, picker, refresh, button, connected in (
+            ("脉冲板", self.board_port, self.board_refresh_button, self.board_button, board_connected),
+            ("主控板", self.main_board_port, self.main_board_refresh_button, self.main_board_button,
+             main_board_connected),
+        ):
+            picker.setEnabled(board_ready and not connected)
+            refresh.setEnabled(board_ready and not connected)
+            button.setEnabled(board_ready)
+            action = "断开" if connected else "连接"
+            button.setText(action)
+            button.setAccessibleName(f"{action}{name}串口")
+        for field in self.y_inputs:
+            field.setEnabled(available and self.board_thread is None)
         self.set_y_button.setEnabled(board_ready and board_connected and not simulated)
         self.set_y_button.setToolTip("关闭模拟并连接脉冲板后可设置 y 值。" if simulated or not board_connected
                                      else f"下发三个 y 值，index_d 固定为 {SHAPE_INDEX_D}。")
         self.start_button.setEnabled(available and simulated)
         self.single_button.setText("恢复" if self.scope_frozen else "单次评价")
         self.single_button.setEnabled(can_resume or (available and (simulated or can_freeze)))
+        can_adjust = board_ready and board_connected and main_board_connected and can_freeze and not simulated
+        self.single_adjust_button.setEnabled(can_adjust)
+        self.single_adjust_button.setToolTip("调整设备当前工况。" if can_adjust
+                                             else "连接示波器、脉冲板和主控板后可调整。")
         self.open_button.setEnabled(available)
         self.stop_button.setEnabled(busy and not self.worker.cancelled.is_set())
 
@@ -1214,6 +1362,85 @@ class WaveformWindow(W.QMainWindow):
         self.scope_frozen = True
         self.start_evaluation(ScopeEvaluationSettings(frame, self.evaluation_thresholds(),
                                                       red_windows=self.red_windows.copy(), auto_y0=self.auto_y0))
+
+    def start_single_adjustment(self):
+        if not self.single_adjust_button.isEnabled():
+            return
+        if self.confirmed_y is None:
+            self.prompt_y_setup()
+            return
+        if self.scope_frozen:
+            self.single_evaluation()
+        settings = SingleAdjustmentSettings(self.confirmed_y, self.evaluation_thresholds(),
+                                            self.red_windows.copy(), self.auto_y0)
+        task = SingleAdjustmentTask(settings, self.board_connection, self.main_board_connection, self)
+        task.progress.connect(self.show_adjustment_progress, Qt.ConnectionType.QueuedConnection)
+        task.measurement_ready.connect(self.show_adjustment_measurement, Qt.ConnectionType.QueuedConnection)
+        task.y_confirmed.connect(self.confirm_y_values, Qt.ConnectionType.QueuedConnection)
+        task.finished.connect(self.finish_adjustment, Qt.ConnectionType.QueuedConnection)
+        self.worker = task
+        self.scope_frozen = True
+        self.clear_evaluation()
+        self.progress.setRange(0, 0)
+        self.progress_label.setText("准备单次调整…")
+        self.raw_threshold.setText(f"<{settings.thresholds['raw_limit_pct']:g}%")
+        self.set_verdict("调整中")
+        self.update_controls()
+        try:
+            self.scope_thread.submit_adjustment(task)
+        except ConnectionError as error:
+            task.fail(str(error))
+
+    def show_adjustment_progress(self, message):
+        if not self.worker.cancelled.is_set():
+            self.progress_label.setText(message)
+        self.append_log(message, level="system")
+
+    def show_adjustment_measurement(self, frame, measurement):
+        self.displayed_frame = frame
+        self.set_scope_voltage_view(frame)
+        point = f"{SCOPE_CHANNEL} · {frame.received_at:%H:%M:%S.%f}"[:-3]
+        self.condition.setText(point)
+        self.log_measurement(point, measurement)
+        self.render_evaluation(measurement, scope_mode=True)
+
+    def finish_adjustment(self):
+        task = self.worker
+        outcome = task.outcome
+        self.worker = None
+        task.deleteLater()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(int(outcome.evaluated > 0))
+        self.reason.setText(outcome.message)
+        if outcome.status == "failed":
+            self.progress_label.setText("单次调整失败")
+            self.set_verdict("待复核", "review")
+            level = "error"
+        elif outcome.status == "stopped":
+            self.progress_label.setText("单次调整已停止")
+            self.set_verdict("已停止")
+            level = "warning"
+        else:
+            self.progress_label.setText("单次调整结束")
+            level = "success" if outcome.status == "passed" else "warning"
+        self.append_log(outcome.message, level=level)
+        confirmed = []
+        if outcome.y_values is not None:
+            confirmed.append("，".join(f"y{i}={value}" for i, value in enumerate(outcome.y_values)))
+        if outcome.enabled_drivers is not None:
+            mask = outcome.enabled_drivers
+            confirmed.append(f"使能开启（0x{mask:02X}）" if mask else "使能关闭")
+        if outcome.current_centiamp is not None:
+            confirmed.append(f"一级电流 {outcome.current_centiamp / 100:.2f} A")
+        if confirmed:
+            self.append_log(f"最后确认  {' · '.join(confirmed)}。")
+        self.update_controls()
+        if outcome.setup_required:
+            self.invalidate_y_setup()
+            if not self.closing:
+                self.prompt_y_setup()
+        if self.closing:
+            self.close()
 
     def start_run(self, *, single):
         if self.worker is not None or not self.simulation_toggle.isChecked():
@@ -1458,8 +1685,6 @@ class WaveformWindow(W.QMainWindow):
             value.clear()
 
     def show_measurement(self, measurement):
-        report = measurement.report
-        shape, flatness = report["shape"], report["flatness"]
         settings = self.worker.settings
         scope_mode = isinstance(settings, ScopeEvaluationSettings)
         file_mode = measurement.source_file is not None
@@ -1469,22 +1694,31 @@ class WaveformWindow(W.QMainWindow):
             point = measurement.source_file.name
         else:
             point = f"{measurement.frequency_khz} kHz · {measurement.width_ns} ns"
-        alignment = shape["score_pct"]
-        aligned_value = "—" if alignment is None else f"{alignment:.2f}%"
-        raw_value = f"{flatness['raw_max_pct']:.2f}%"
-        verdict = measurement.verdict
-        state, level = {"达标": ("pass", "success"), "未达标": ("fail", "error"),
-                        "待复核": ("review", "warning")}[verdict]
-        self.append_log(f"{point}  {verdict}  红蓝偏差 {aligned_value}  不平度 {raw_value}", level=level)
+        self.log_measurement(point, measurement)
         if self.worker.cancelled.is_set() or (scope_mode and not self.scope_frozen):
             return
         self.progress.setValue(measurement.index)
         if not (file_mode or scope_mode):
             self.condition.setText(point)
             self.progress_label.setText(f"模拟 {measurement.index} / {settings.count} 个工况")
+        self.render_evaluation(measurement, scope_mode=scope_mode)
+
+    def log_measurement(self, point, measurement):
+        alignment = measurement.report["shape"]["score_pct"]
+        aligned_value = "—" if alignment is None else f"{alignment:.2f}%"
+        raw_value = f"{measurement.report['flatness']['raw_max_pct']:.2f}%"
+        verdict = measurement.verdict
+        level = {"达标": "success", "未达标": "error", "待复核": "warning"}[verdict]
+        self.append_log(f"{point}  {verdict}  红蓝偏差 {aligned_value}  不平度 {raw_value}", level=level)
+
+    def render_evaluation(self, measurement, *, scope_mode):
+        report = measurement.report
+        shape, flatness = report["shape"], report["flatness"]
+        verdict = measurement.verdict
+        state = {"达标": "pass", "未达标": "fail", "待复核": "review"}[verdict]
         self.set_verdict(verdict, state)
         self.show_axis_readouts(shape)
-        self.raw_value.setText(raw_value)
+        self.raw_value.setText(f"{flatness['raw_max_pct']:.2f}%")
         self.show_axis_advice(shape)
         pulse = measurement.pulse
         self.evaluated_pulse = pulse
@@ -1522,7 +1756,10 @@ class WaveformWindow(W.QMainWindow):
 
     def draw_pulse(self, pulse, window, *, scope_mode=False):
         if scope_mode:
-            self.scope_preview_range = self.plot.viewRange()
+            if self.scope_preview_range is None:
+                self.scope_preview_range = self.plot.viewRange()
+            for item in self.scope_evaluation_items:
+                self.plot.removeItem(item)
             self.scope_curve.hide()
             self.time_axis.set_scope_division(None)
             self.plot.setLabel("bottom", PULSE_TIME_LABEL, units="ns", color="#6b7280")
@@ -1544,9 +1781,18 @@ class WaveformWindow(W.QMainWindow):
         self.reset_zoom()
 
     def closeEvent(self, event):
+        if isinstance(self.worker, SingleAdjustmentTask):
+            self.closing = True
+            self.stop_run()
+            self.update_controls()
+            event.ignore()
+            return
         if self.board_thread is None:
-            self.disconnect_board()
-        if self.scope_thread is None and self.worker is None and self.board_thread is None:
+            self.disconnect_serial_board(main=False)
+        if self.main_board_thread is None:
+            self.disconnect_serial_board(main=True)
+        if (self.scope_thread is None and self.worker is None
+                and self.board_thread is None and self.main_board_thread is None):
             super().closeEvent(event)
             return
         self.closing = True
