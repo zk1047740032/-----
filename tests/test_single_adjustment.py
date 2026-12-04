@@ -4,7 +4,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock
 
-from main_board_port import MainBoardState
+from main_board_port import CurrentReply, MainBoardState
 from pulse_board_port import PulseBoardState
 from scope_capture import ScopeFrame
 from single_adjustment import SingleAdjustmentSettings, run_single_adjustment
@@ -16,6 +16,10 @@ from test_feedback import samples
 INITIAL_Y = (1200, 1700, 2400)
 INDEX_D = b"\x12\x34"
 WINDOWS = {axis: OBSERVATION_WINDOWS[axis] for axis in AXIS_LABELS}
+ORIGINAL_MASK = 5
+ORIGINAL_CURRENTS = (40, 0, 183)
+RAMP_DOWN = [("current", 123), ("current", 23), ("current", 0)]
+RAMP_UP = [("current", 100), ("current", 200), ("current", 223)]
 
 
 def make_frame(acquisition_id, dip, *, seed=42):
@@ -34,7 +38,7 @@ class BoardDoubles:
     def __init__(self, initial_y=INITIAL_Y):
         self.events = []
         self.pulse_state = make_pulse_state(initial_y)
-        self.main_state = MainBoardState(0, 0x7F, 123)
+        self.main_state = MainBoardState(0, 0x6D, ORIGINAL_CURRENTS, 50000, 150, (0, 0, 0, 0))
         self.pulse = Mock(port="COM11")
         self.pulse.read_state.side_effect = lambda: self.pulse_state
         self.pulse.set_shape_raw.side_effect = self.set_shape
@@ -51,12 +55,17 @@ class BoardDoubles:
     def set_enable(self, mask, *, cancelled):
         self.events.append(("enable", mask))
         self.main_state = replace(self.main_state, driver_unlock=0x40 | mask | (mask << 3),
-                                  current_centiamp=self.main_state.current_centiamp if mask else 0)
+                                  stage_currents_centiamp=self.main_state.stage_currents_centiamp if mask else (0, 0, 0))
         return self.main_state
 
-    def set_current(self, current, *, cancelled):
+    def set_current(self, current, *, expected_mask, cancelled):
+        if not self.main_state.drivers_match(expected_mask) or not expected_mask:
+            raise OSError("设置电流时主控板必须开启原使能掩码")
         self.events.append(("current", current))
-        self.main_state = replace(self.main_state, current_centiamp=current)
+        p1 = min(ORIGINAL_CURRENTS[0], current)
+        currents = (p1, 0, current - p1)
+        self.main_state = replace(self.main_state, stage_currents_centiamp=currents)
+        return CurrentReply((380, 850, 1200), currents, self.main_state.driver_unlock), self.main_state
 
 
 class SingleAdjustmentTests(unittest.TestCase):
@@ -101,11 +110,12 @@ class SingleAdjustmentTests(unittest.TestCase):
         self.assertEqual((result.evaluated, result.y_values), (5, INITIAL_Y))
         self.assertEqual(self.devices.events, [
             ("capture", INITIAL_Y),
-            ("enable", 0), ("shape", trial, INDEX_D), ("current", 123), ("enable", 7),
+            *RAMP_DOWN, ("enable", 0), ("shape", trial, INDEX_D), ("enable", ORIGINAL_MASK), *RAMP_UP,
             ("capture", trial), ("capture", trial), ("capture", trial),
-            ("enable", 0), ("shape", INITIAL_Y, INDEX_D), ("current", 123), ("enable", 7),
+            *RAMP_DOWN, ("enable", 0), ("shape", INITIAL_Y, INDEX_D), ("enable", ORIGINAL_MASK), *RAMP_UP,
             ("capture", INITIAL_Y),
         ])
+        self.assertEqual((result.enabled_drivers, result.total_current_centiamp), (ORIGINAL_MASK, 223))
         self.assertEqual(self.readbacks, [trial, INITIAL_Y])
         first_window = self.measurements[0].report["window"]
         for item in self.measurements[1:]:
@@ -122,15 +132,14 @@ class SingleAdjustmentTests(unittest.TestCase):
         self.devices.main.set_enabled.side_effect = disable_then_stop
         result = self.adjust([make_frame(1, -.22)])
         self.assertEqual((result.status, result.enabled_drivers), ("stopped", 0))
-        self.assertEqual(self.devices.events, [("capture", INITIAL_Y), ("enable", 0)])
+        self.assertEqual(self.devices.events, [("capture", INITIAL_Y), *RAMP_DOWN, ("enable", 0)])
 
     def test_failed_y_write_stops_with_unknown_y_and_requires_setup(self):
         self.devices.pulse.set_shape_raw.side_effect = TimeoutError("应答超时")
         result = self.adjust([make_frame(1, -.22)])
         self.assertEqual((result.status, result.enabled_drivers, result.setup_required), ("failed", 0, True))
         self.assertIn("0x42 的结果未知", result.message)
-        self.devices.main.set_current.assert_not_called()
-        self.assertEqual(self.devices.events, [("capture", INITIAL_Y), ("enable", 0)])
+        self.assertEqual(self.devices.events, [("capture", INITIAL_Y), *RAMP_DOWN, ("enable", 0)])
 
     def test_changed_timing_readback_prevents_reenabling(self):
         def set_shape_with_timing_change(*args, **kwargs):
@@ -140,16 +149,73 @@ class SingleAdjustmentTests(unittest.TestCase):
         result = self.adjust([make_frame(1, -.22)])
         self.assertEqual((result.status, result.enabled_drivers), ("failed", 0))
         self.assertIn("工况回读", result.message)
-        self.devices.main.set_current.assert_not_called()
+        self.assertEqual(self.devices.events[-2:], [("enable", 0), ("shape", (1200, 1700, 2410), INDEX_D)])
 
-    def test_failed_current_confirmation_keeps_disabled_and_reports_last_y(self):
-        self.devices.main.set_current.side_effect = TimeoutError("电流应答超时")
+    def test_failed_ramp_up_disables_and_reports_last_y(self):
+        def lose_status_on_ramp_up(current, **kwargs):
+            result = self.devices.set_current(current, **kwargs)
+            if current == 100:
+                raise TimeoutError("电流应答超时")
+            return result
+
+        self.devices.main.set_current.side_effect = lose_status_on_ramp_up
         result = self.adjust([make_frame(1, -.22)])
         trial = (1200, 1700, 2410)
         self.assertEqual((result.status, result.enabled_drivers, result.y_values), ("failed", 0, trial))
         self.assertIn("0xA1 的结果未知", result.message)
         self.assertIn("当前 y 值待新采集复评", result.message)
-        self.assertEqual(self.devices.events, [("capture", INITIAL_Y), ("enable", 0), ("shape", trial, INDEX_D)])
+        self.assertIn("已确认主控板使能关闭", result.message)
+        self.assertEqual(self.devices.events, [
+            ("capture", INITIAL_Y), *RAMP_DOWN, ("enable", 0), ("shape", trial, INDEX_D),
+            ("enable", ORIGINAL_MASK), ("current", 100), ("enable", 0),
+        ])
+
+    def test_matching_total_with_changed_stage_distribution_does_not_capture(self):
+        def redistribute_final_step(current, **kwargs):
+            reply, state = self.devices.set_current(current, **kwargs)
+            if current == 223:
+                state = replace(state, stage_currents_centiamp=(41, 0, 182))
+            return reply, state
+
+        self.devices.main.set_current.side_effect = redistribute_final_step
+        result = self.adjust([make_frame(1, -.22)])
+        self.assertIn("三路电流与起始工作点不符", result.message)
+        self.assertEqual((result.status, result.evaluated, result.enabled_drivers), ("failed", 1, 0))
+        self.assertEqual(self.devices.events[-2:], [("current", 223), ("enable", 0)])
+
+    def test_main_board_timing_mismatch_stops_before_ramp_up(self):
+        def changed_frequency_on_enable(mask, *, cancelled):
+            state = self.devices.set_enable(mask, cancelled=cancelled)
+            return replace(state, frequency_hz=80000) if mask else state
+
+        self.devices.main.set_enabled.side_effect = changed_frequency_on_enable
+        result = self.adjust([make_frame(1, -.22)])
+        self.assertIn("50000 Hz / 150 ns", result.message)
+        self.assertIn("80000 Hz / 150 ns", result.message)
+        self.assertEqual((result.status, result.evaluated, result.enabled_drivers), ("failed", 1, 0))
+        self.assertEqual(self.devices.events[-2:], [("enable", ORIGINAL_MASK), ("enable", 0)])
+
+    def test_cancel_after_reenable_sends_disable_with_fresh_stop_token(self):
+        def stop_at_zero_current(mask, *, cancelled):
+            self.assertFalse(cancelled.is_set())
+            state = self.devices.set_enable(mask, cancelled=cancelled)
+            if mask:
+                self.cancelled.set()
+            return state
+
+        self.devices.main.set_enabled.side_effect = stop_at_zero_current
+        result = self.adjust([make_frame(1, -.22)])
+        self.assertEqual((result.status, result.enabled_drivers), ("stopped", 0))
+        self.assertEqual(self.devices.events[-2:], [("enable", ORIGINAL_MASK), ("enable", 0)])
+
+    def test_failed_shutdown_leaves_enable_and_current_unconfirmed(self):
+        self.devices.main_state = replace(self.devices.main_state, system_status=0x0100)
+        self.devices.main.set_enabled.side_effect = TimeoutError("等待关闭状态超时")
+        result = self.adjust([])
+        self.assertIn("报警 0x0100", result.message)
+        self.assertIn("关闭状态待确认", result.message)
+        self.assertEqual((result.status, result.enabled_drivers, result.total_current_centiamp), ("failed", None, None))
+        self.devices.main.set_enabled.assert_called_once()
 
     def test_replayed_acquisition_id_is_rejected_after_a_step(self):
         frame = make_frame(1, -.22)

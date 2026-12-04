@@ -162,6 +162,6 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         release_ack.set()
         self.wait_for(lambda: window.worker is None)
         self.assertIn("使能保持关闭", window.reason.text())
-        self.assertEqual(self.devices.events, [("enable", 0)])
+        self.assertEqual(self.devices.events[-2:], [("current", 0), ("enable", 0)])
         self.devices.pulse.close.assert_not_called()
         self.devices.main.close.assert_not_called()

@@ -1430,8 +1430,8 @@ class WaveformWindow(W.QMainWindow):
         if outcome.enabled_drivers is not None:
             mask = outcome.enabled_drivers
             confirmed.append(f"使能开启（0x{mask:02X}）" if mask else "使能关闭")
-        if outcome.current_centiamp is not None:
-            confirmed.append(f"一级电流 {outcome.current_centiamp / 100:.2f} A")
+        if outcome.total_current_centiamp is not None:
+            confirmed.append(f"总电流 {outcome.total_current_centiamp / 100:.2f} A")
         if confirmed:
             self.append_log(f"最后确认  {' · '.join(confirmed)}。")
         self.update_controls()
