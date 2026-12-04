@@ -33,7 +33,7 @@ class SingleAdjustmentOutcome:
 
 
 def run_single_adjustment(settings, pulse_board, main_board, capture, cancelled, *,
-                          on_progress, on_y_confirmed, on_measurement):
+                          on_progress, on_y_confirmed, on_measurement, on_passed=None):
     """Drive the existing leveling session using verified board transactions and fresh frames."""
     phase = "核对起始 y 值"
     uncertain_write = ""
@@ -136,33 +136,42 @@ def run_single_adjustment(settings, pulse_board, main_board, capture, cancelled,
         capture_phase = "采集起始波形"
         while True:
             report_progress(capture_phase)
-            frame = capture(cancelled)
-            if cancelled.is_set():
-                raise CancelledError
-            if frame.acquisition_id is None:
-                raise ValueError("示波器未确认本次新采集。")
-            index = evaluated + 1
-            report_progress("评价起始波形" if index == 1 else "复评新采集波形")
-            record, item = evaluate_scope_frame(
-                frame, settings.thresholds, index=index, window=session.window,
-                red_windows=settings.red_windows if index == 1 else None,
-                auto_y0=settings.auto_y0 if index == 1 else False,
-            )
-            if cancelled.is_set():
-                raise CancelledError
-            if index == 1:
-                state = session.start(record, item.report, acquisition_id=frame.acquisition_id)
-            else:
-                state = session.observe(record, item.report, applied=session.pending_move is not None,
-                                        acquisition_id=frame.acquisition_id)
-            evaluated = index
-            pending_review = False
-            on_measurement(frame, item)
-            if cancelled.is_set():
-                raise CancelledError
-            action = state["next_action"]
-            if action is None:
-                return outcome("passed" if state["status"] == "flat" else "completed", state["message"])
+            with capture(cancelled) as frame:
+                if cancelled.is_set():
+                    raise CancelledError
+                if frame.acquisition_id is None:
+                    raise ValueError("示波器未确认本次新采集。")
+                index = evaluated + 1
+                report_progress("评价起始波形" if index == 1 else "复评新采集波形")
+                record, item = evaluate_scope_frame(
+                    frame, settings.thresholds, index=index, window=session.window,
+                    red_windows=settings.red_windows if index == 1 else None,
+                    auto_y0=settings.auto_y0 if index == 1 else False,
+                )
+                if cancelled.is_set():
+                    raise CancelledError
+                if index == 1:
+                    state = session.start(record, item.report, acquisition_id=frame.acquisition_id)
+                else:
+                    state = session.observe(record, item.report, applied=session.pending_move is not None,
+                                            acquisition_id=frame.acquisition_id)
+                evaluated = index
+                pending_review = False
+                on_measurement(frame, item)
+                if cancelled.is_set():
+                    raise CancelledError
+                action = state["next_action"]
+                if action is None:
+                    status = "passed" if state["status"] == "flat" else "completed"
+                    message = state["message"]
+                    if status == "passed" and on_passed is not None:
+                        report_progress("保存达标波形的示波器截图")
+                        try:
+                            path = on_passed(last_main.timing, last_y)
+                        except (OSError, ValueError) as error:
+                            return outcome("screenshot_failed", f"{message} 截图保存失败。{error}")
+                        message = f"{message} 示波器截图已保存到 {path}。"
+                    return outcome(status, message)
             if action["kind"] == "repeat":
                 capture_phase = "同参数复采"
                 continue

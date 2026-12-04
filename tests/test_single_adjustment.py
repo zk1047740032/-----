@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from threading import Event
@@ -80,7 +81,7 @@ class SingleAdjustmentTests(unittest.TestCase):
 
         def capture(_):
             self.devices.events.append(("capture", self.devices.pulse_state.y_values))
-            return next(frames)
+            return nullcontext(next(frames))
 
         settings = SingleAdjustmentSettings(initial_y, dict(alignment_tolerance_pct=7., raw_limit_pct=15.),
                                             WINDOWS, False)

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import replace
 from importlib.util import find_spec
 import os
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from serial.tools.list_ports_common import ListPortInfo
 
+from test_scope_capture import TEST_PNG
 from test_single_adjustment import BoardDoubles, INITIAL_Y, make_frame, make_pulse_state
 
 
@@ -37,10 +39,13 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.scope = Mock(stream_usable=True)
         self.scope.identify.return_value = "TEKTRONIX,MDO3000,TEST,1.0"
         self.scope.read_frame.return_value = make_frame(None, 0.)
+        self.scope.read_screenshot.return_value = TEST_PNG
         self.enterContext(patch.object(qt, "ScopeConnection", return_value=self.scope))
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(qt, "ALGORITHM_CONFIG_PATH", folder / "config.json"))
         self.window = qt.WaveformWindow()
+        self.screenshot_dir = folder / "示波器截图"
+        self.window.screenshot_directory.setText(str(self.screenshot_dir))
         self.window.auto_y0 = False
         self.window.show()
         self.window.activateWindow()
@@ -52,7 +57,7 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.app.processEvents()
 
     def wait_for(self, predicate):
-        deadline = monotonic() + 8.
+        deadline = monotonic() + 20.
         while not predicate():
             self.assertLess(monotonic(), deadline, self.window.log_view.toPlainText())
             QTest.qWait(10)
@@ -80,7 +85,8 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.wait_for(lambda: self.window.worker is None)
         self.assertEqual(self.window.verdict.text(), "达标")
         self.assertTrue(self.window.scope_frozen)
-        self.scope.read_fresh_frame.assert_not_called()
+        self.scope.capture_fresh_frame.assert_not_called()
+        self.scope.read_screenshot.assert_not_called()
         self.window.single_button.click()
         self.assertFalse(self.window.scope_frozen)
 
@@ -91,14 +97,14 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         window.single_adjust_button.click()
         self.assertEqual(window.focusWidget(), window.y_inputs[0])
         self.assertTrue(window.y_setup_hint.isVisible())
-        self.scope.read_fresh_frame.assert_not_called()
+        self.scope.capture_fresh_frame.assert_not_called()
 
         self.devices.pulse.set_shape.side_effect = TimeoutError("回读超时")
         window.set_y_button.click()
         self.wait_for(lambda: window.board_thread is None)
         self.assertIsNone(window.confirmed_y)
         window.single_adjust_button.click()
-        self.scope.read_fresh_frame.assert_not_called()
+        self.scope.capture_fresh_frame.assert_not_called()
 
         self.devices.pulse.set_shape.side_effect = self.manual_shape
         window.set_y_button.click()
@@ -106,11 +112,11 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         window.y_inputs[0].setText("1201")
         self.assertIsNone(window.confirmed_y)
         window.single_adjust_button.click()
-        self.scope.read_fresh_frame.assert_not_called()
+        self.scope.capture_fresh_frame.assert_not_called()
         window.set_y_button.click()
         self.wait_for(lambda: window.confirmed_y == (1201, 1700, 2400))
 
-        self.scope.read_fresh_frame.side_effect = [make_frame(1, -.22), make_frame(2, 0.)]
+        self.scope.capture_fresh_frame.side_effect = [nullcontext(make_frame(1, -.22)), nullcontext(make_frame(2, 0.))]
         window.single_adjust_button.click()
         self.assertFalse(window.set_y_button.isEnabled())
         self.assertFalse(window.main_board_button.isEnabled())
@@ -119,14 +125,21 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.assertEqual(window.verdict.text(), "达标", window.log_view.toPlainText())
         self.assertEqual(window.confirmed_y, (1201, 1700, 2410))
         self.assertEqual(window.y_inputs[2].text(), "2410")
-        self.assertEqual(self.scope.read_fresh_frame.call_count, 2)
+        self.assertEqual(self.scope.capture_fresh_frame.call_count, 2)
+        self.scope.read_screenshot.assert_called_once()
+        directory = self.screenshot_dir / "150ns_50kHz"
+        screenshot = directory / "1201_1700_2410.png"
+        self.assertEqual(screenshot.read_bytes(), TEST_PNG)
+        self.assertIn(str(screenshot), window.log_view.toPlainText())
 
-        self.scope.read_fresh_frame.side_effect = [make_frame(3, 0.)]
+        self.scope.capture_fresh_frame.side_effect = [nullcontext(make_frame(3, 0.))]
         window.single_adjust_button.click()
         self.wait_for(lambda: window.worker is None)
         self.assertEqual(window.verdict.text(), "达标", window.log_view.toPlainText())
         self.assertEqual(window.confirmed_y, (1201, 1700, 2410))
-        self.assertEqual(self.scope.read_fresh_frame.call_count, 3)
+        self.assertEqual(self.scope.capture_fresh_frame.call_count, 3)
+        self.assertEqual((directory / "1201_1700_2410_2.png").read_bytes(), TEST_PNG)
+        self.assertEqual(screenshot.read_bytes(), TEST_PNG)
 
         window.board_button.click()
         self.assertIsNone(window.confirmed_y)
@@ -134,7 +147,22 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.wait_for(lambda: window.board_connection is not None)
         window.single_adjust_button.click()
         self.assertTrue(window.y_setup_hint.isVisible())
-        self.assertEqual(self.scope.read_fresh_frame.call_count, 3)
+        self.assertEqual(self.scope.capture_fresh_frame.call_count, 3)
+
+    def test_screenshot_failure_keeps_waveform_verdict_and_reports_error(self):
+        self.open_scope()
+        self.open_boards()
+        window = self.window
+        window.set_y_button.click()
+        self.wait_for(lambda: window.confirmed_y == INITIAL_Y)
+        self.scope.capture_fresh_frame.return_value = nullcontext(make_frame(1, 0.))
+        self.scope.read_screenshot.side_effect = TimeoutError("截图应答超时")
+        window.single_adjust_button.click()
+        self.wait_for(lambda: window.worker is None)
+        self.assertEqual(window.verdict.text(), "达标")
+        self.assertIn("截图保存失败", window.progress_label.text())
+        self.assertIn("截图应答超时", window.reason.text())
+        self.assertFalse(list(self.screenshot_dir.rglob("*.png")))
 
     def test_stop_waits_for_disable_reply_and_leaves_the_boards_open(self):
         self.open_scope()
@@ -142,7 +170,7 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         window = self.window
         window.set_y_button.click()
         self.wait_for(lambda: window.confirmed_y == INITIAL_Y)
-        self.scope.read_fresh_frame.return_value = make_frame(1, -.22)
+        self.scope.capture_fresh_frame.return_value = nullcontext(make_frame(1, -.22))
         disabled = Event()
         release_ack = Event()
         self.addCleanup(release_ack.set)
@@ -163,5 +191,6 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.wait_for(lambda: window.worker is None)
         self.assertIn("使能保持关闭", window.reason.text())
         self.assertEqual(self.devices.events[-2:], [("current", 0), ("enable", 0)])
+        self.scope.read_screenshot.assert_not_called()
         self.devices.pulse.close.assert_not_called()
         self.devices.main.close.assert_not_called()

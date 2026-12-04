@@ -1,14 +1,16 @@
 from concurrent.futures import CancelledError
 from datetime import datetime, timezone
 from io import BytesIO
+from struct import pack
 from threading import Event
 import unittest
 from unittest.mock import Mock
+from zlib import compress, crc32
 
 import numpy as np
 
 from fiber1100_algorithm import evaluate_waveform
-from scope_capture import ScopeConnection, ScopeFrame, read_waveform
+from scope_capture import PNG_SIGNATURE, ScopeConnection, ScopeFrame, read_waveform
 from waveform_simulation import ScopeEvaluationSettings, run_evaluation, simulate_capture
 
 
@@ -21,6 +23,14 @@ START_SEQUENCE = (b"ACQUIRE:STATE STOP;:ACQUIRE:MODE SAMPLE;:ACQUIRE:STOPAFTER S
                   b":ACQUIRE:STATE RUN\n")
 RESTORE_ACQUISITION = (b"ACQUIRE:STATE STOP;:ACQUIRE:MODE AVERAGE;:ACQUIRE:STOPAFTER RUNSTOP;"
                        b":ACQUIRE:STATE RUN\n")
+
+
+def png_chunk(kind, data):
+    return pack(">I", len(data)) + kind + data + pack(">I", crc32(kind + data))
+
+
+TEST_PNG = (PNG_SIGNATURE + png_chunk(b"IHDR", pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+            + png_chunk(b"IDAT", compress(bytes(4))) + png_chunk(b"IEND", b""))
 
 
 class ScopeCaptureTests(unittest.TestCase):
@@ -66,6 +76,31 @@ class ScopeCaptureTests(unittest.TestCase):
         scope = ScopeConnection(socket, BytesIO(ACQUISITION_SETTINGS + b"0"))
         with self.assertRaisesRegex(ValueError, "缺少换行"):
             scope.read_fresh_frame(Event())
+        self.assertFalse(scope.stream_usable)
+        self.assertEqual(socket.sendall.call_args.args, (RESTORE_ACQUISITION,))
+
+    def test_screenshot_is_read_before_restarting_the_completed_acquisition(self):
+        waveform = b"20\n" + PREAMBLE + b"#240" + bytes(40) + b"\n40e-9;0.5;0;0\n"
+        sequence = ACQUISITION_SETTINGS + b"0\n1\n" + waveform
+        for payload in (TEST_PNG, b"#0" + TEST_PNG + b"\n", b"#2" + str(len(TEST_PNG)).encode() + TEST_PNG):
+            with self.subTest(prefix=payload[:8]):
+                socket = Mock()
+                scope = ScopeConnection(socket, BytesIO(sequence + b":SAVE:IMAGE:FILEFORMAT BMP\n" + payload + b"1\n"))
+                with scope.capture_fresh_frame(Event()) as frame:
+                    self.assertEqual(frame.acquisition_id, 1)
+                    self.assertEqual(scope.read_screenshot(), TEST_PNG)
+                    self.assertNotIn(RESTORE_ACQUISITION, [item.args[0] for item in socket.sendall.call_args_list])
+                commands = [item.args[0] for item in socket.sendall.call_args_list]
+                self.assertEqual(commands[-5:], [b"SAVE:IMAGE:FILEFORMAT PNG\n", b"HARDCOPY START\n", b"*OPC?\n",
+                                                 b"SAVE:IMAGE:FILEFORMAT BMP\n", RESTORE_ACQUISITION])
+
+    def test_truncated_screenshot_is_rejected_and_acquisition_is_restored(self):
+        waveform = b"20\n" + PREAMBLE + b"#240" + bytes(40) + b"\n40e-9;0.5;0;0\n"
+        socket = Mock()
+        scope = ScopeConnection(socket, BytesIO(ACQUISITION_SETTINGS + b"0\n1\n" + waveform + b"PNG\n" + TEST_PNG[:-3]))
+        with self.assertRaisesRegex(ValueError, "PNG 数据不完整"):
+            with scope.capture_fresh_frame(Event()):
+                scope.read_screenshot()
         self.assertFalse(scope.stream_usable)
         self.assertEqual(socket.sendall.call_args.args, (RESTORE_ACQUISITION,))
 

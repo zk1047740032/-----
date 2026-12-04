@@ -1,8 +1,10 @@
 """Windows desktop frontend for square-wave evaluation and adjustment."""
 
+from concurrent.futures import CancelledError
 from contextlib import suppress
 from datetime import datetime
 from ipaddress import ip_address
+from itertools import count
 import json
 from math import ceil, isfinite
 from pathlib import Path
@@ -275,21 +277,47 @@ class SingleAdjustmentTask(QObject):
     measurement_ready = Signal(object, object)
     finished = Signal()
 
-    def __init__(self, settings, pulse_board, main_board, parent):
+    def __init__(self, settings, pulse_board, main_board, screenshot_directory, parent):
         super().__init__(parent)
         self.settings = settings
         self.pulse_board = pulse_board
         self.main_board = main_board
+        self.screenshot_directory = screenshot_directory
         self.cancelled = Event()
         self.outcome = None
 
     def run(self, scope):
         self.outcome = run_single_adjustment(
-            self.settings, self.pulse_board, self.main_board, scope.read_fresh_frame, self.cancelled,
+            self.settings, self.pulse_board, self.main_board, scope.capture_fresh_frame, self.cancelled,
             on_progress=self.progress.emit, on_y_confirmed=self.y_confirmed.emit,
             on_measurement=self.measurement_ready.emit,
+            on_passed=lambda timing, y_values: self.save_screenshot(scope, timing, y_values),
         )
         self.finished.emit()
+
+    def save_screenshot(self, scope, timing, y_values):
+        frequency_hz, width_ns = timing
+        frequency_khz = f"{frequency_hz / 1000:.3f}".rstrip("0").rstrip(".")
+        directory = self.screenshot_directory / f"{width_ns}ns_{frequency_khz}kHz"
+        directory.mkdir(parents=True, exist_ok=True)
+        image = scope.read_screenshot()
+        if self.cancelled.is_set():
+            raise CancelledError
+        stem = "_".join(map(str, y_values))
+        for index in count(1):
+            suffix = "" if index == 1 else f"_{index}"
+            path = directory / f"{stem}{suffix}.png"
+            try:
+                output = path.open("xb")
+            except FileExistsError:
+                continue
+            try:
+                with output:
+                    output.write(image)
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
+            return path
 
     def fail(self, message):
         self.outcome = SingleAdjustmentOutcome("failed", message, y_values=self.settings.initial_y)
@@ -521,7 +549,7 @@ class WaveformWindow(W.QMainWindow):
         documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
         self.screenshot_directory = W.QLineEdit(str((Path(documents) if documents else Path.home()) / "示波器截图"))
         self.screenshot_directory.setAccessibleName("截图目录")
-        self.screenshot_directory.setToolTip("自动调平达标后保存示波器截图的目录。")
+        self.screenshot_directory.setToolTip("单次调整达标后，按工况保存示波器截图的目录。")
         browse = W.QPushButton("浏览")
         browse.clicked.connect(self.choose_screenshot_directory)
         connection.addRow("截图目录", self.field_with_buttons(self.screenshot_directory, browse))
@@ -1369,11 +1397,17 @@ class WaveformWindow(W.QMainWindow):
         if self.confirmed_y is None:
             self.prompt_y_setup()
             return
+        directory_text = self.screenshot_directory.text().strip()
+        if not directory_text:
+            self.screenshot_directory.setFocus()
+            self.append_log("请填写达标截图的保存目录。", level="warning")
+            return
+        directory = Path(directory_text).absolute()
         if self.scope_frozen:
             self.single_evaluation()
         settings = SingleAdjustmentSettings(self.confirmed_y, self.evaluation_thresholds(),
                                             self.red_windows.copy(), self.auto_y0)
-        task = SingleAdjustmentTask(settings, self.board_connection, self.main_board_connection, self)
+        task = SingleAdjustmentTask(settings, self.board_connection, self.main_board_connection, directory, self)
         task.progress.connect(self.show_adjustment_progress, Qt.ConnectionType.QueuedConnection)
         task.measurement_ready.connect(self.show_adjustment_measurement, Qt.ConnectionType.QueuedConnection)
         task.y_confirmed.connect(self.confirm_y_values, Qt.ConnectionType.QueuedConnection)
@@ -1419,6 +1453,9 @@ class WaveformWindow(W.QMainWindow):
         elif outcome.status == "stopped":
             self.progress_label.setText("单次调整已停止")
             self.set_verdict("已停止")
+            level = "warning"
+        elif outcome.status == "screenshot_failed":
+            self.progress_label.setText("达标，截图保存失败")
             level = "warning"
         else:
             self.progress_label.setText("单次调整结束")

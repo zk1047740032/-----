@@ -1,11 +1,13 @@
 """Read synchronized Tektronix waveform frames over the SCPI socket server."""
 
 from concurrent.futures import CancelledError
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import lru_cache
 from math import isfinite
 from time import monotonic
+from zlib import crc32
 
 import numpy as np
 
@@ -21,6 +23,8 @@ MAX_SCOPE_POINTS = 1_000_000
 MAX_TEXT_BYTES = 512
 MAX_PREAMBLE_BYTES = 4096
 FOCUS_SAMPLES_PER_SIDE = 16_384
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,47 @@ def read_waveform(stream):
     return ScopeFrame(time_s, voltage_v, interval, datetime.now().astimezone())
 
 
+def _read_screenshot_png(stream):
+    first = stream.read(1)
+    size = None
+    if first == b"#":
+        width = stream.read(1)
+        if not width.isdigit():
+            raise ValueError("示波器截图的数据块长度字段无效。")
+        if width != b"0":
+            digits = stream.read(int(width))
+            if len(digits) != int(width) or not digits.isdigit():
+                raise ValueError("示波器截图的数据块长度字段不完整。")
+            size = int(digits)
+            if not len(PNG_SIGNATURE) < size <= MAX_SCREENSHOT_BYTES:
+                raise ValueError("示波器截图的数据块长度超出范围。")
+        first = stream.read(1)
+    header = first + stream.read(len(PNG_SIGNATURE) - 1)
+    if header != PNG_SIGNATURE:
+        raise ValueError("示波器未返回 PNG 截图。")
+    image = bytearray(header)
+    limit = MAX_SCREENSHOT_BYTES if size is None else size
+    has_pixels = False
+    while True:
+        chunk = stream.read(8)
+        if len(chunk) != 8:
+            raise ValueError("示波器截图的 PNG 数据不完整。")
+        length, kind = int.from_bytes(chunk[:4], "big"), chunk[4:]
+        if len(image) == len(PNG_SIGNATURE) and (kind != b"IHDR" or length != 13):
+            raise ValueError("示波器截图缺少有效的 PNG 头。")
+        if len(image) + length + 12 > limit:
+            raise ValueError("示波器截图的 PNG 数据长度超出范围。")
+        content = stream.read(length + 4)
+        if len(content) != length + 4 or crc32(kind + content[:-4]) != int.from_bytes(content[-4:], "big"):
+            raise ValueError("示波器截图的 PNG 数据不完整或校验失败。")
+        image.extend(chunk + content)
+        has_pixels |= kind == b"IDAT"
+        if kind == b"IEND":
+            if length or not has_pixels or (size is not None and len(image) != size):
+                raise ValueError("示波器截图的 PNG 结尾无效。")
+            return bytes(image)
+
+
 class ScopeConnection:
     def __init__(self, connection, stream):
         self.connection = connection
@@ -171,10 +216,12 @@ class ScopeConnection:
             self.stream_usable = False
             raise
 
-    def query(self, command):
+    def query(self, command, *, after_binary=False):
         self.send(command)
         try:
             raw = self.stream.readline(MAX_TEXT_BYTES + 1)
+            if after_binary and raw in (b"\n", b"\r\n"):
+                raw = self.stream.readline(MAX_TEXT_BYTES + 1)
         except OSError as error:
             self.stream_usable = False
             if isinstance(error, TimeoutError):
@@ -213,7 +260,12 @@ class ScopeConnection:
         raise ValueError("示波器返回的采集状态无效。")
 
     def read_fresh_frame(self, cancelled):
-        """Trigger one new sequence on this socket and restore the previous acquisition settings."""
+        with self.capture_fresh_frame(cancelled) as frame:
+            return frame
+
+    @contextmanager
+    def capture_fresh_frame(self, cancelled):
+        """Hold the completed sequence until its evaluation and optional screenshot finish."""
         if cancelled.is_set():
             raise CancelledError
         settings = self.query("ACQUIRE:MODE?;:ACQUIRE:STOPAFTER?;:ACQUIRE:STATE?")
@@ -252,6 +304,8 @@ class ScopeConnection:
             except (OSError, ValueError):
                 self.stream_usable = False
                 raise
+            self._acquisition_id += 1
+            yield replace(frame, acquisition_id=self._acquisition_id)
         finally:
             try:
                 self.send(f"ACQUIRE:STATE STOP;:ACQUIRE:MODE {mode};:ACQUIRE:STOPAFTER {stop_after};"
@@ -259,8 +313,26 @@ class ScopeConnection:
             except OSError as error:
                 self.stream_usable = False
                 raise OSError(f"示波器采集设置恢复失败。{error}") from error
-        self._acquisition_id += 1
-        return replace(frame, acquisition_id=self._acquisition_id)
+
+    def read_screenshot(self):
+        image_format = self.query("SAVE:IMAGE:FILEFORMAT?").rpartition(" ")[-1].upper()
+        if image_format not in ("PNG", "BMP", "TIF", "TIFF"):
+            raise ValueError(f"示波器返回的截图格式无效（{image_format}）。")
+        if image_format != "PNG":
+            self.send("SAVE:IMAGE:FILEFORMAT PNG")
+        try:
+            self.send("HARDCOPY START")
+            image = _read_screenshot_png(self.stream)
+            # Synchronize the next SCPI response even if the image has a trailing newline.
+            if self.query("*OPC?", after_binary=True) != "1":
+                raise ValueError("示波器没有确认截图传输完成。")
+            return image
+        except (OSError, ValueError):
+            self.stream_usable = False
+            raise
+        finally:
+            if image_format != "PNG":
+                self.send(f"SAVE:IMAGE:FILEFORMAT {image_format}")
 
     def read_frame(self):
         # Record length may change on the front panel while a frame is requested.
