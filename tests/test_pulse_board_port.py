@@ -26,9 +26,9 @@ class PulseBoardPortTests(unittest.TestCase):
     def set_shape(self, index_d=STATE.index_d):
         return self.board.set_shape_raw(STATE.y0, STATE.y1, STATE.y2, index_d)
 
-    def test_open_configures_115200_8n1_without_sending_a_command(self):
+    def test_open_configures_115200_8n2_without_sending_a_command(self):
         self.serial_factory.assert_called_once_with(
-            port=None, baudrate=115200, bytesize=8, parity="N", stopbits=1,
+            port=None, baudrate=115200, bytesize=8, parity="N", stopbits=2,
             timeout=1.0, write_timeout=1.0, xonxoff=False, rtscts=False, dsrdtr=False,
         )
         self.assertEqual(self.serial.port, "COM42")

@@ -6,13 +6,13 @@ import re
 from struct import Struct
 from threading import Lock
 
-from serial import EIGHTBITS, PARITY_NONE, STOPBITS_ONE, Serial
+from serial import EIGHTBITS, PARITY_NONE, STOPBITS_TWO, Serial
 
 
 BOARD_BAUDRATE = 115_200
-SHAPE_INDEX_D = 120
+SHAPE_INDEX_D = 120  # Raw register value for 1.20 in the OEM UI.
 SHAPE_REGISTER_MAX = 0xFFFF
-SHAPE_BYTEORDER = "big"  # Provisional until verified on the pulse board.
+SHAPE_BYTEORDER = "big"
 FRAME_PREFIX = b"\x57\x00\x00"
 FRAME_END = b"\r\n"
 STATUS_COMMAND = 0x32
@@ -68,7 +68,7 @@ class PulseBoardPort:
         self._lock = Lock()
         self._serial = Serial(
             port=None, baudrate=BOARD_BAUDRATE, bytesize=EIGHTBITS, parity=PARITY_NONE,
-            stopbits=STOPBITS_ONE, timeout=1.0, write_timeout=1.0,
+            stopbits=STOPBITS_TWO, timeout=1.0, write_timeout=1.0,
             xonxoff=False, rtscts=False, dsrdtr=False,
         )
         self._serial.dtr = False
