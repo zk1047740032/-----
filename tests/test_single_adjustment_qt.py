@@ -79,6 +79,17 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         window.main_board_button.click()
         self.wait_for(lambda: window.main_board_connection is not None)
 
+    def set_y_while_disabled(self, expected=INITIAL_Y):
+        running = self.devices.main_state
+        self.devices.main_state = replace(running, driver_unlock=0x40, stage_currents_centiamp=(0, 0, 0))
+        try:
+            self.window.set_y_button.click()
+            self.assertIsNotNone(self.window.board_thread)
+            self.wait_for(lambda: self.window.board_thread is None)
+            self.assertEqual(self.window.confirmed_y, expected, self.window.log_view.toPlainText())
+        finally:
+            self.devices.main_state = running
+
     def test_single_evaluation_needs_only_the_scope(self):
         self.open_scope()
         self.window.single_button.click()
@@ -90,6 +101,41 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.window.single_button.click()
         self.assertFalse(self.window.scope_frozen)
 
+    def test_manual_y_requires_fresh_disabled_state_at_zero_current(self):
+        self.open_boards()
+        window = self.window
+        disabled = replace(self.devices.main_state, driver_unlock=0x40, stage_currents_centiamp=(0, 0, 0))
+        blocked_states = (
+            (replace(disabled, driver_unlock=0x45), "请求/实际使能 0x05/0x00"),
+            (replace(disabled, driver_unlock=0x68), "请求/实际使能 0x00/0x05"),
+            (replace(disabled, stage_currents_centiamp=(0, 0, 1)), "总电流 0.01 A"),
+        )
+        for state, detail in blocked_states:
+            with self.subTest(detail=detail):
+                self.devices.main_state = state
+                window.set_y_button.click()
+                self.wait_for(lambda: window.board_thread is None)
+                self.devices.pulse.set_shape.assert_not_called()
+                self.assertIsNone(window.confirmed_y)
+                self.assertIn(detail, window.log_view.toPlainText())
+
+        self.devices.main_state = disabled
+        self.devices.main.read_state.side_effect = TimeoutError("等待主控板 0x44 有效应答超时")
+        window.set_y_button.click()
+        self.wait_for(lambda: window.board_thread is None)
+        self.devices.pulse.set_shape.assert_not_called()
+        self.assertIn("等待主控板 0x44 有效应答超时", window.log_view.toPlainText())
+
+        self.devices.main.read_state.side_effect = lambda: self.devices.main_state
+        window.set_y_button.click()
+        self.wait_for(lambda: window.confirmed_y == INITIAL_Y)
+        self.devices.pulse.set_shape.assert_called_once_with(*INITIAL_Y)
+        self.devices.main.set_enabled.assert_not_called()
+        self.devices.main.set_current.assert_not_called()
+
+        window.main_board_button.click()
+        self.assertFalse(window.set_y_button.isEnabled())
+
     def test_only_confirmed_setup_starts_adjustment_and_reconnect_clears_it(self):
         window = self.window
         self.open_scope()
@@ -100,21 +146,17 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.scope.capture_fresh_frame.assert_not_called()
 
         self.devices.pulse.set_shape.side_effect = TimeoutError("回读超时")
-        window.set_y_button.click()
-        self.wait_for(lambda: window.board_thread is None)
-        self.assertIsNone(window.confirmed_y)
+        self.set_y_while_disabled(None)
         window.single_adjust_button.click()
         self.scope.capture_fresh_frame.assert_not_called()
 
         self.devices.pulse.set_shape.side_effect = self.manual_shape
-        window.set_y_button.click()
-        self.wait_for(lambda: window.confirmed_y == INITIAL_Y)
+        self.set_y_while_disabled()
         window.y_inputs[0].setText("1201")
         self.assertIsNone(window.confirmed_y)
         window.single_adjust_button.click()
         self.scope.capture_fresh_frame.assert_not_called()
-        window.set_y_button.click()
-        self.wait_for(lambda: window.confirmed_y == (1201, 1700, 2400))
+        self.set_y_while_disabled((1201, 1700, 2400))
 
         self.scope.capture_fresh_frame.side_effect = [nullcontext(make_frame(1, -.22)), nullcontext(make_frame(2, 0.))]
         window.single_adjust_button.click()
@@ -153,8 +195,7 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.open_scope()
         self.open_boards()
         window = self.window
-        window.set_y_button.click()
-        self.wait_for(lambda: window.confirmed_y == INITIAL_Y)
+        self.set_y_while_disabled()
         self.scope.capture_fresh_frame.return_value = nullcontext(make_frame(1, 0.))
         self.scope.read_screenshot.side_effect = TimeoutError("截图应答超时")
         window.single_adjust_button.click()
@@ -168,8 +209,7 @@ class SingleAdjustmentQtTests(unittest.TestCase):
         self.open_scope()
         self.open_boards()
         window = self.window
-        window.set_y_button.click()
-        self.wait_for(lambda: window.confirmed_y == INITIAL_Y)
+        self.set_y_while_disabled()
         self.scope.capture_fresh_frame.return_value = nullcontext(make_frame(1, -.22))
         disabled = Event()
         release_ack = Event()

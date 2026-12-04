@@ -436,15 +436,19 @@ class BoardPortThread(QThread):
 
 
 class BoardShapeThread(QThread):
-    def __init__(self, connection, values, parent):
+    def __init__(self, connection, main_board, values, parent):
         super().__init__(parent)
         self.connection = connection
+        self.main_board = main_board
         self.values = values
         self.state = None
         self.error = None
 
     def run(self):
         try:
+            state = self.main_board.read_state()
+            if not state.drivers_match(0) or state.total_current_centiamp != 0:
+                raise OSError(f"设置 y 前须确认主控板关使能且三路电流均为 0 A。0x44 回读 {state.describe()}。")
             self.state = self.connection.set_shape(*self.values)
         except (OSError, ValueError) as error:
             self.error = error
@@ -1234,7 +1238,7 @@ class WaveformWindow(W.QMainWindow):
             value, _ = field.validator().locale().toInt(field.text())
             values.append(value)
         self.invalidate_y_setup()
-        thread = BoardShapeThread(self.board_connection, values, self)
+        thread = BoardShapeThread(self.board_connection, self.main_board_connection, values, self)
         self.board_thread = thread
         thread.finished.connect(self.finish_board_shape)
         self.update_controls()
@@ -1247,7 +1251,8 @@ class WaveformWindow(W.QMainWindow):
         if thread.error is None:
             self.confirm_y_values(thread.state.y_values)
             y0, y1, y2 = self.confirmed_y
-            self.append_log(f"脉冲板回读一致。y0={y0}，y1={y1}，y2={y2}，index_d={SHAPE_INDEX_D}。", level="success")
+            self.append_log(f"写入前已确认主控板关使能且为 0 A。脉冲板回读一致。"
+                            f"y0={y0}，y1={y1}，y2={y2}，index_d={SHAPE_INDEX_D}。", level="success")
         else:
             self.append_log(f"脉冲板 y 值设置失败。{thread.error}", level="error")
             self.y_setup_hint.show()
@@ -1311,9 +1316,11 @@ class WaveformWindow(W.QMainWindow):
             button.setAccessibleName(f"{action}{name}串口")
         for field in self.y_inputs:
             field.setEnabled(available and self.board_thread is None)
-        self.set_y_button.setEnabled(board_ready and board_connected and not simulated)
-        self.set_y_button.setToolTip("关闭模拟并连接脉冲板后可设置 y 值。" if simulated or not board_connected
-                                     else f"下发三个 y 值，index_d 固定为 {SHAPE_INDEX_D}。")
+        self.set_y_button.setEnabled(board_ready and board_connected and main_board_connected and not simulated)
+        self.set_y_button.setToolTip("关闭模拟并连接脉冲板和主控板后可设置 y 值。"
+                                     if simulated or not (board_connected and main_board_connected)
+                                     else f"确认主控板关使能且三路电流均为 0 A 后下发 y，"
+                                          f"index_d 固定为 {SHAPE_INDEX_D}。")
         self.start_button.setEnabled(available and simulated)
         self.single_button.setText("恢复" if self.scope_frozen else "单次评价")
         self.single_button.setEnabled(can_resume or (available and (simulated or can_freeze)))
